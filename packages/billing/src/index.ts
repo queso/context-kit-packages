@@ -25,7 +25,7 @@ export {
   type PlanEntitlement,
 } from "./entitlement.js";
 export { syncSubscription, syncCustomerSubscriptions, type SyncResult } from "./subscriptions.js";
-export { createWebhookHandler, processEvent, type EventOutcome, type WebhookHandlerOptions } from "./webhooks.js";
+export { createWebhookHandler, processEvent, processEventNotification, type EventOutcome, type WebhookHandlerOptions } from "./webhooks.js";
 export {
   computeOverage,
   enqueueUsage,
@@ -61,8 +61,10 @@ export { bootstrapCatalog, type Catalog, type BootstrapResult } from "./bootstra
 export type CreateBillingOptions = {
   db: BillingDb;
   config: BillingConfig;
-  /** The endpoint signing secret. When set, `webhookHandler` is available. */
+  /** Signing secret of the destination that sends snapshot events. `webhookHandler` needs it. */
   webhookSecret?: string;
+  /** Signing secret of the destination that sends the thin meter error events. `webhookHandler` takes both. */
+  meterErrorWebhookSecret?: string;
   now?: () => Date;
 } & (
   | { stripe: Stripe; secretKey?: never; stripeOptions?: never }
@@ -79,6 +81,7 @@ export type CreateBillingOptions = {
  *   db,
  *   secretKey: process.env.STRIPE_SECRET_KEY!,
  *   webhookSecret: process.env.STRIPE_WEBHOOK_SECRET,
+ *   meterErrorWebhookSecret: process.env.STRIPE_METER_ERROR_WEBHOOK_SECRET,
  *   config: { plans: { ... }, fallbackPlan: null, overage: { ... }, gracePeriodDays: 7 },
  * });
  * ```
@@ -113,7 +116,15 @@ export function createBilling(options: CreateBillingOptions) {
     enqueueUsage: (record: UsageRecord, db?: BillingDb) => enqueueUsage(db ? { ...ctx, db } : ctx, record),
     reportPendingUsage: (opts?: { limit?: number }) => reportPendingUsage(ctx, opts),
     reconcile: (opts?: { repairCustomers?: boolean }) => reconcile(ctx, opts),
-    webhookHandler: options.webhookSecret ? createWebhookHandler(ctx, { secret: options.webhookSecret }) : undefined,
+    /** The Route Handler for both webhook destinations. Throws on a request when `webhookSecret` is not set. */
+    webhookHandler: options.webhookSecret
+      ? createWebhookHandler(ctx, {
+          secret: options.webhookSecret,
+          ...(options.meterErrorWebhookSecret ? { meterErrorSecret: options.meterErrorWebhookSecret } : {}),
+        })
+      : async (_request: Request): Promise<Response> => {
+          throw new Error("billing.webhookHandler needs webhookSecret, the signing secret of the Stripe webhook destination");
+        },
   };
 }
 

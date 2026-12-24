@@ -92,6 +92,10 @@ export class FakeStripe {
   readonly invoices = new Map<string, Json>();
   /** Proration invoice items waiting for the next invoice, by subscription id. */
   readonly pendingProrations = new Map<string, Json[]>();
+  /** Full v2 events, served at GET /v2/core/events/{id}. */
+  readonly v2Events = new Map<string, Json>();
+  /** Runs after a request is handled and before its response is returned. */
+  afterHandling: ((r: RecordedRequest) => Promise<void>) | undefined;
   /** How many lines a preview invoice embeds; the rest are only on its lines URL. */
   previewLinesEmbedded = 10;
   private readonly previewLines = new Map<string, Json[]>();
@@ -360,6 +364,7 @@ export class FakeStripe {
     }
     const [status, body] = this.route(req);
     if (idemKey && method === "POST") this.idempotent.set(idemKey, { status, body });
+    if (this.afterHandling) await this.afterHandling(req);
     if (failure?.afterHandling) {
       if (failure.network) throw new TypeError("fake network error");
       return json(failure.status, failure.body);
@@ -371,6 +376,10 @@ export class FakeStripe {
     const { method, path, params } = req;
     let m: RegExpMatchArray | null;
 
+    if (method === "GET" && (m = path.match(/^\/v2\/core\/events\/([^/]+)$/))) {
+      const event = this.v2Events.get(m[1]!);
+      return event ? [200, event] : [404, { error: { code: "not_found", message: `Event ${m[1]} not found.` } }];
+    }
     if (method === "POST" && path === "/v1/customers") {
       const id = nextId("cus");
       return [200, this.putCustomer(id, (params.metadata as Record<string, string>) ?? {})];

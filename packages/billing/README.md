@@ -50,7 +50,8 @@ import { db } from "@/db";
 export const billing = createBilling({
   db,
   secretKey: process.env.STRIPE_SECRET_KEY!,          // a restricted key (rk_...) is recommended
-  webhookSecret: process.env.STRIPE_WEBHOOK_SECRET,   // whsec_..., enables billing.webhookHandler
+  webhookSecret: process.env.STRIPE_WEBHOOK_SECRET,   // whsec_..., needed by billing.webhookHandler
+  meterErrorWebhookSecret: process.env.STRIPE_METER_ERROR_WEBHOOK_SECRET,
   config: {
     plans: {
       pro: { includedUnits: 250, priceLookupKey: "okm_pro_monthly" },
@@ -125,7 +126,7 @@ invoice.payment_failed
 // app/api/billing/webhook/route.ts
 import { billing } from "@/lib/billing";
 
-export const POST = billing.webhookHandler!;
+export const POST = billing.webhookHandler;
 ```
 
 **Checkout and portal from Server Actions.** Server Actions can be called by direct POST, so authorize inside each one. Call `redirect` after any `try/catch`, because it works by throwing.
@@ -266,7 +267,16 @@ How each row is reported once:
 - Usage from a period whose invoice is already finalized becomes `late` and is not sent: Stripe would accept it without ever billing it.
 - Usage that arrives before the subject's subscription is synced stays pending. Usage after a canceled subscription's last period, or for a subscription without the overage price, is marked `failed`.
 
-A 200 from Stripe does not mean the event was billed; Stripe validates meter events asynchronously and reports errors as the thin events `v1.billing.meter.error_report_triggered` and `v1.billing.meter.no_meter_found`. Handling those is not in this version (see "Not built yet").
+A 200 from Stripe does not mean the event was billed. Stripe validates meter events afterwards and reports the invalid ones in two events, `v1.billing.meter.error_report_triggered` and `v1.billing.meter.no_meter_found`. The webhook handler marks the rows they name `failed`, with Stripe's code and message in `last_error`.
+
+- Stripe has these two only as thin events, so they need a second webhook destination with its own signing secret (`meterErrorWebhookSecret`). `billing.webhookHandler` takes both destinations, so the app has one route file. It tells the two kinds of event apart by their body and accepts each only with the secret of its own destination.
+- An error report lists sample errors, so it may not name every row. Errors that match no row are counted in `last_error` of the stored event in `billing_webhook_event`.
+- A `failed` row is usage that was not billed, and the package never resends it. Alert on both. To bill it after the cause is fixed, enqueue it again under a new source id (for example `<run id>:2`) with the same `occurredAt`, while the invoice of that period is still open.
+
+```sql
+select source_id, last_error from billing_usage_report where status in ('failed', 'needs_review', 'late');
+select stripe_event_id, last_error from billing_webhook_event where type like 'v1.billing.meter.%' and last_error is not null;
+```
 
 ## 7. Repair
 
@@ -322,5 +332,4 @@ Store it as `STRIPE_TEST_SECRET_KEY` in your secrets manager. To run the suite i
 
 ## Not built yet
 
-- Handling the meter error thin events.
 - Storage for a customer-set spending cap. The app enforces its own cap (issue #7, section 3).

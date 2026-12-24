@@ -62,13 +62,18 @@ describe("createBilling", () => {
     const customer = await billing.ensureCustomer("123");
     expect(customer).toMatch(/^cus_/);
     expect((await billing.getEntitlement("123")).plan).toBe("free");
-    expect(billing.webhookHandler).toBeUndefined();
   });
 
   test("exposes a webhook handler when a signing secret is given", async () => {
     const { db } = await createTestDb();
     const billing = pkg.createBilling({ db, stripe: fake.client(), config: testConfig, webhookSecret: "whsec_x" });
-    const res = await billing.webhookHandler!(new Request("https://app.test/x", { method: "POST", body: "{}" }));
+    const res = await billing.webhookHandler(new Request("https://app.test/x", { method: "POST", body: "{}" }));
     expect(res.status).toBe(400);
+  });
+
+  test.each([undefined, ""])("without a signing secret (%p) the webhook handler says what is missing", async (webhookSecret) => {
+    const { db } = await createTestDb();
+    const billing = pkg.createBilling({ db, stripe: fake.client(), config: testConfig, webhookSecret });
+    await expect(billing.webhookHandler(new Request("https://app.test/x", { method: "POST", body: "{}" }))).rejects.toThrow(/webhookSecret/);
   });
 });

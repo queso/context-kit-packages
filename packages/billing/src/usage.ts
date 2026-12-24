@@ -216,8 +216,20 @@ function classify(err: unknown, identifier: string): Classified {
   return { kind: "blocked", reason: "unexpected" };
 }
 
+const IDEMPOTENCY_PREFIX = "context-kit-billing:meter:";
+
+/** The idempotency key of one attempt to send a row. */
+function idempotencyKey(sourceId: string, attempt: number): string {
+  return `${IDEMPOTENCY_PREFIX}${sourceId}:${attempt}`;
+}
+
+/** The source id inside an idempotency key made by this package, or null for any other string. */
+export function sourceIdFromIdempotencyKey(key: string): string | null {
+  return key.startsWith(IDEMPOTENCY_PREFIX) ? key.slice(IDEMPOTENCY_PREFIX.length).replace(/:\d+$/, "") : null;
+}
+
 /** Removes anything key-shaped from a Stripe message before it is stored or thrown. */
-function redact(message: string): string {
+export function redact(message: string): string {
   return message.replace(/\b(sk|rk|pk)_(test|live)_[A-Za-z0-9*]+/g, "$1_$2_[redacted]").slice(0, 1000);
 }
 
@@ -391,7 +403,7 @@ async function reportOne(ctx: BillingContext, row: Row, leaseId: string, now: Da
     // including a 500, so one key would turn a single server error into a
     // permanent one. Duplicates across attempts are refused by `identifier`.
     await ctx.stripe.billing.meterEvents.create(buildMeterEventParams(row, customer.id), {
-      idempotencyKey: `context-kit-billing:meter:${row.sourceId}:${attempts}`,
+      idempotencyKey: idempotencyKey(row.sourceId, attempts),
     });
   } catch (err) {
     const c = classify(err, row.sourceId);

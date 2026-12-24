@@ -30,6 +30,7 @@ const tarballs = join(out, "tarballs");
 
 const BILLING_TABLES = ["billing_customer", "billing_subscription", "billing_usage_report", "billing_webhook_event"];
 const WEBHOOK_SECRET = "whsec_consumer_check";
+const METER_ERROR_SECRET = "whsec_consumer_check_meter_errors";
 
 const serverUrl = process.env.DATABASE_URL;
 if (!serverUrl || !/^postgres(ql)?:/.test(serverUrl)) {
@@ -71,6 +72,7 @@ const serverEnv = {
   ...env,
   STRIPE_SECRET_KEY: "rk_test_consumer_check_placeholder",
   STRIPE_WEBHOOK_SECRET: WEBHOOK_SECRET,
+  STRIPE_METER_ERROR_WEBHOOK_SECRET: METER_ERROR_SECRET,
 };
 
 async function packAndInstall() {
@@ -165,8 +167,15 @@ async function checkHttp(sql: SQL) {
   check(forged.status === 400, "the webhook refuses a wrong signature (400)", forged.status);
   const signed = await postEvent(event, WEBHOOK_SECRET);
   check(signed.status === 200, "the webhook accepts a signed event (200)", signed.status);
-  const rows = await sql`select stripe_event_id from billing_webhook_event`;
-  check(rows.length === 1 && rows[0].stripe_event_id === event.id, "only the signed event is stored", rows);
+  // A thin event of a type the package ignores, so nothing is fetched from Stripe either.
+  const thin = { id: "evt_consumer_check_thin", object: "v2.core.event", type: "v1.customer.created", livemode: false, created: new Date().toISOString() };
+  const crossed = await postEvent(thin, WEBHOOK_SECRET);
+  check(crossed.status === 400, "a thin event signed with the snapshot secret is refused (400)", crossed.status);
+  const thinSigned = await postEvent(thin, METER_ERROR_SECRET);
+  check(thinSigned.status === 200, "the same route accepts a signed thin event (200)", thinSigned.status);
+  const rows = await sql`select stripe_event_id from billing_webhook_event order by 1`;
+  const stored = rows.map((row: { stripe_event_id: string }) => row.stripe_event_id);
+  check(stored.join() === [event.id, thin.id].join(), "only the signed events are stored", stored);
 }
 
 const admin = new SQL(serverUrl);

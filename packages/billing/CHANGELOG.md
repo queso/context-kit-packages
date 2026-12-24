@@ -16,6 +16,7 @@ First release.
 - Subscription sync from the API (`syncSubscription`, `syncCustomerSubscriptions`) and `reconcile` to rebuild state
 - `getEntitlement` / `resolveEntitlement`: the plan-gating read, with a grace period for `past_due`. `fallbackPlan` in the config names the plan of a subject without a qualifying subscription, or is `null` for no plan and zero included units (`NoPlanEntitlement`)
 - Webhook Route Handler with signature verification and an idempotent event store; payloads are never applied, objects are re-fetched
+- The same handler takes the thin meter error events (`v1.billing.meter.error_report_triggered`, `v1.billing.meter.no_meter_found`) with a second signing secret, and marks the usage rows they name `failed` with the reason
 - Meter-event outbox (`enqueueUsage`, `reportPendingUsage`) that reports each usage record once, and `computeOverage`. Rows are claimed with a lease and sent outside any transaction; Stripe's refusal of an identifier it already holds ends a row as sent; credential, permission, meter and unrecognised errors leave rows pending and throw `UsageReportingBlockedError`; monthly subscriptions only
 - Hosted Checkout (anchored to the 1st of the month, UTC), success-page fulfilment (`completeCheckout`) and Customer Portal sessions
 - `previewPlanChange` and `changePlan`: prorated upgrades and downgrades that apply at once and touch only the licensed item, with `PlanChangeError` for a change that is refused

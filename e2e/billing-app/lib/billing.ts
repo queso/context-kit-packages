@@ -7,7 +7,8 @@ export function getBilling(): Billing {
   instance ??= createBilling({
     db,
     secretKey: process.env.STRIPE_SECRET_KEY ?? "",
-    webhookSecret: process.env.STRIPE_WEBHOOK_SECRET ?? "",
+    webhookSecret: process.env.STRIPE_WEBHOOK_SECRET,
+    meterErrorWebhookSecret: process.env.STRIPE_METER_ERROR_WEBHOOK_SECRET,
     config: {
       plans: {
         pro: { includedUnits: 250, priceLookupKey: "okm_pro_monthly" },
