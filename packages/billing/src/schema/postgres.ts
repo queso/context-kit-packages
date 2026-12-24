@@ -105,5 +105,8 @@ export const billingUsageReport = pgTable(
     sentAt: timestamp("sent_at", tz),
     createdAt: timestamp("created_at", tz).defaultNow().notNull(),
   },
-  (table) => [index("billing_usage_report_status_idx").on(table.status, table.createdAt)]
+  (table) => [
+    index("billing_usage_report_status_idx").on(table.status, table.createdAt),
+    index("billing_usage_report_subject_idx").on(table.subjectId, table.occurredAt),
+  ]
 );

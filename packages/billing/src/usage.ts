@@ -1,5 +1,6 @@
-import { and, asc, desc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, lt, or, sql, sum } from "drizzle-orm";
 import type Stripe from "stripe";
+import { monthStartUtc } from "./allowance.js";
 import { billingCustomer, billingSubscription, billingUsageReport } from "./schema/postgres.js";
 import { PRINTABLE_ASCII } from "./customers.js";
 import { redact } from "./redact.js";
@@ -25,12 +26,33 @@ function assertNonNegativeInteger(name: string, n: number): void {
 }
 
 /**
+ * The units recorded as overage for a subject in the UTC calendar month of
+ * `at`. They are paid for separately, so take them off the month's usage before
+ * comparing it with the allowance. Otherwise a customer who already has overage
+ * would get less from an upgrade than it paid for.
+ */
+export async function getOverage(ctx: Pick<BillingContext, "db">, subjectId: string, at: Date): Promise<number> {
+  const [row] = await ctx.db
+    .select({ units: sum(billingUsageReport.value) })
+    .from(billingUsageReport)
+    .where(
+      and(
+        eq(billingUsageReport.subjectId, subjectId),
+        gte(billingUsageReport.occurredAt, monthStartUtc(at)),
+        lt(billingUsageReport.occurredAt, monthStartUtc(at, 1))
+      )
+    );
+  return Number(row?.units ?? 0);
+}
+
+/**
  * The part of one usage record that falls above the period's allowance.
  *
- * `usedBefore` is the subject's total for the period from records before this
- * one, in ledger order. Summed over a period's records in order, the results
- * equal `max(0, total - allowance)`, so each unit is billed once. `allowance` is the
- * entitlement's, for the current month.
+ * `usedBefore` is what earlier records of the month took from the allowance: the
+ * subject's total in the ledger minus `getOverage`. While the allowance stays
+ * the same, the results of a month's records add up to `max(0, total -
+ * allowance)`, so each unit is billed once. After an upgrade, the added
+ * allowance is used up before more overage is billed.
  */
 export function computeOverage(input: { allowance: number; usedBefore: number; units: number }): number {
   assertNonNegativeInteger("allowance", input.allowance);

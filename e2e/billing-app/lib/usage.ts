@@ -1,4 +1,4 @@
-import { computeOverage, type Entitlement } from "@context-kit/billing"
+import { type BillingDb, computeOverage, type Entitlement } from "@context-kit/billing"
 import { and, eq, gte, lt, ne, sql, sum } from "drizzle-orm"
 import { db } from "@/db"
 import { usageRecords } from "@/db/schema"
@@ -6,8 +6,11 @@ import { getBilling } from "@/lib/billing"
 
 const month = (date: Date) => Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1)
 
-/** Credits an account has used in the UTC calendar month of `at`, leaving out one run if given. */
-export async function creditsUsed(accountId: number, at: Date, exceptRunId = "", tx: Pick<typeof db, "select"> = db) {
+/**
+ * Credits an account has taken from its allowance in the UTC calendar month of `at`, leaving out one run if given.
+ * Credits billed as overage are paid for separately, so they do not count.
+ */
+export async function creditsUsed(accountId: number, at: Date, exceptRunId = "", tx: BillingDb = db) {
   const monthStart = new Date(month(at))
   const monthEnd = new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth() + 1, 1))
   const [total] = await tx
@@ -21,7 +24,8 @@ export async function creditsUsed(accountId: number, at: Date, exceptRunId = "",
         ne(usageRecords.runId, exceptRunId)
       )
     )
-  return Number(total?.credits ?? 0)
+  const overage = await getBilling().getOverage(String(accountId), at, tx)
+  return Math.max(0, Number(total?.credits ?? 0) - overage)
 }
 
 /** `admitted` is the entitlement from when the run was let in. Store it with the run. */

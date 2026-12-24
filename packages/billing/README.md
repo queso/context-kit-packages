@@ -238,7 +238,7 @@ export async function changePlan(formData: FormData) {
 }
 ```
 
-`changePlan` refuses a downgrade as `allowance_used` when the account has used more this month than it would then have paid for. `unitsUsed` is the month's usage from your ledger, which the package cannot see. The [allowance of a partial month](#allowance-of-a-partial-month) alone does not cover this: a customer could use the whole allowance of the largest plan on the 1st, move back an hour later and get nearly the whole fee credited.
+`changePlan` refuses a downgrade as `allowance_used` when the account has used more this month than it would then have paid for. `unitsUsed` is what the account took from its allowance this month. It comes from your ledger, which the package cannot see. The [allowance of a partial month](#allowance-of-a-partial-month) alone does not cover this: a customer could use the whole allowance of the largest plan on the 1st, move back an hour later and get nearly the whole fee credited.
 
 `requireAccountAdmin` is your own function. It returns the account, or stops the request when the visitor is not signed in or is not an admin of it.
 
@@ -261,7 +261,7 @@ const notices = new Map([
   ["current_plan", "You are already on that plan."],
   ["already_subscribed", "You already have a subscription. Change its plan instead."],
   ["unpaid_invoice", "Pay your open invoice before you subscribe again."],
-  ["allowance_used", "You have used more this month than you would have on that plan. You can change to it next month."],
+  ["allowance_used", "You have used more this month than you would have after that change. You can change to it next month."],
   ["no_active_subscription", "The plan can only be changed while the subscription is active."],
   ["unsupported_subscription", "This subscription cannot be changed here. Please contact us."],
   ["unknown_plan", "That plan does not exist."],
@@ -287,7 +287,7 @@ export default async function BillingPage(props: {
         Plan: {status.plan ?? "none"}, {status.includedUnits} credits a month
       </p>
       {status.allowance !== status.includedUnits && (
-        <p>This month: {status.allowance} credits, because the plan does not cover the whole month.</p>
+        <p>This month: {status.allowance} credits, because your plan started or changed during the month.</p>
       )}
       {status.inGracePeriod && <p>Payment failed. The plan stops on {day(status.graceEndsAt)}.</p>}
       {status.cancelAt && <p>Ends on {day(status.cancelAt)}.</p>}
@@ -356,7 +356,7 @@ export default async function ChangePlanPage(props: {
       <p>
         Change from {preview.fromPlan} to {preview.toPlan} now. Your next invoice changes by{" "}
         {amount.format(preview.prorationAmount / 100)} for the rest of this month, and you
-        have {preview.allowance} credits this month, of which {unitsUsed} are used.
+        have {preview.allowance} credits this month, of which {unitsUsed} are used, not counting overage.
       </p>
       <input type="hidden" name="accountId" value={account.id} />
       <button name="plan" value={preview.toPlan}>
@@ -396,10 +396,11 @@ Ask before starting new work. This reads the local tables, never Stripe:
 ```ts
 const entitlement = await getBilling().getEntitlement(String(account.id))
 if (entitlement.plan === null) return deny("Choose a plan to run reviews", entitlement.reason)
-// entitlement.allowance is what the account may use this month before overage starts
+// entitlement.allowance is what the account can use this month before overage starts.
+// Compare it with creditsUsed() from step 10.
 ```
 
-Compare usage with `allowance`, not with `includedUnits`. In a month in which the plan started or changed, `allowance` is the smaller number, see [Allowance of a partial month](#allowance-of-a-partial-month).
+Compare usage with `allowance`, not with `includedUnits`. They differ in a month in which the plan started, changed or ended, see [Allowance of a partial month](#allowance-of-a-partial-month).
 
 Store `paid` and `allowance` with the run on your server, for step 10. When the plan has ended by the time the run finishes, or a new month has begun, the run is billed under the stored values. Otherwise the current allowance applies.
 
@@ -411,7 +412,7 @@ Enqueue the overage in the transaction that writes your own usage record, so bot
 
 ```ts
 // lib/usage.ts
-import { computeOverage, type Entitlement } from "@context-kit/billing"
+import { type BillingDb, computeOverage, type Entitlement } from "@context-kit/billing"
 import { and, eq, gte, lt, ne, sql, sum } from "drizzle-orm"
 import { db } from "@/db"
 import { usageRecords } from "@/db/schema"
@@ -419,8 +420,11 @@ import { getBilling } from "@/lib/billing"
 
 const month = (date: Date) => Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1)
 
-/** Credits an account has used in the UTC calendar month of `at`, leaving out one run if given. */
-export async function creditsUsed(accountId: number, at: Date, exceptRunId = "", tx: Pick<typeof db, "select"> = db) {
+/**
+ * Credits an account has taken from its allowance in the UTC calendar month of `at`, leaving out one run if given.
+ * Credits billed as overage are paid for separately, so they do not count.
+ */
+export async function creditsUsed(accountId: number, at: Date, exceptRunId = "", tx: BillingDb = db) {
   const monthStart = new Date(month(at))
   const monthEnd = new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth() + 1, 1))
   const [total] = await tx
@@ -434,7 +438,8 @@ export async function creditsUsed(accountId: number, at: Date, exceptRunId = "",
         ne(usageRecords.runId, exceptRunId)
       )
     )
-  return Number(total?.credits ?? 0)
+  const overage = await getBilling().getOverage(String(accountId), at, tx)
+  return Math.max(0, Number(total?.credits ?? 0) - overage)
 }
 
 /** `admitted` is the entitlement from when the run was let in. Store it with the run. */
@@ -463,6 +468,7 @@ export async function recordUsage(
 }
 ```
 
+- `creditsUsed` takes off the credits already billed as overage (`getOverage`). Without that, a customer with overage who upgrades would be billed overage for the credits the upgrade adds.
 - `usageRecords` is the app's own ledger table, with one row per run and the run id as primary key.
 - The month is the UTC calendar month, which is Stripe's billing period for subscriptions this package creates.
 - Credits paid for by a trial or launch grant are not part of the plan's allowance. Leave them out of `usedBefore`, `units` and the `unitsUsed` of a plan change.
@@ -575,9 +581,9 @@ const { synced } = await billing.changePlan({ subjectId, plan: "team", unitsUsed
 - Upgrades and downgrades both apply at once. The unused time on the old plan is credited and the rest of the period on the new plan is charged, both on the next invoice (`proration_behavior: create_prorations`). A customer who upgrades is therefore not charged on the spot.
 - Only the price of the plan's item changes. Its quantity, the metered overage item and the renewal date stay as they are.
 - **Usage already recorded is not re-rated.** Overage enqueued before an upgrade is still billed, also when the new plan would have included it. After a downgrade, units used before it are not billed again, but every unit after it counts against the smaller allowance.
-- `unitsUsed` is the month's usage from the app's ledger. A downgrade is refused as `allowance_used` when it is more than the month's allowance after the change, because the money for the larger plan would be given back after its units were used. A run that finishes between reading `unitsUsed` and the change is not counted.
+- `unitsUsed` is the month's usage from the app's ledger, without the units billed as overage (`billing.getOverage(subjectId, new Date())`). A downgrade is refused as `allowance_used` when it is more than the month's allowance after the change, because the money for the larger plan would be given back after its units were used. A run that finishes between reading `unitsUsed` and the change is not counted.
 - `prorationAmount` is before tax, in cents, and negative for a downgrade. Stripe prorates by the second, so the billed amount can differ from the preview by a few cents.
-- A refused change throws `PlanChangeError` and changes nothing. `err.reason` is `unknown_plan`, `current_plan`, `allowance_used`, `no_active_subscription` (`err.status` says what the subscription is, for example `past_due`), or `unsupported_subscription` (several active subscriptions, a second licensed item, a subscription schedule, or a price with another interval).
+- A refused change throws `PlanChangeError` and changes nothing. `err.reason` is `unknown_plan`, `current_plan`, `allowance_used`, `no_active_subscription` (`err.status` says what the subscription is, for example `past_due`), or `unsupported_subscription` (several active subscriptions, metadata that names another subject, a second licensed item, a subscription schedule, or a price with another interval).
 - A `past_due` subject has to pay first. A proration assumes the open invoice will be paid, so a downgrade would credit time that was never paid for.
 - `synced: false` means Stripe made the change but the local row could not be refreshed. The webhook refreshes it.
 - A subscription that is set to cancel at the end of its period still cancels after a plan change, and Stripe collects the prorations then.
@@ -648,7 +654,7 @@ Stripe prorates the price by time, so the allowance is prorated the same way. `i
 - The current plan is taken to hold until the end of the month, or until `cancelAt` when that is earlier.
 - Time without a subscription counts as the fallback plan, or as zero with `fallbackPlan: null`.
 - With two subscriptions at once, the larger plan counts.
-- When a renewal is unpaid and the grace period is over, or the subscription is `unpaid`, the time since the start of that period does not count. It counts again once the invoice is paid.
+- When a renewal is unpaid and the grace period is over, or the subscription is `unpaid`, the time since the start of that period does not count. That also holds after Stripe cancels the subscription, and when the invoice is voided or marked uncollectible. It counts again once the invoice is paid.
 - After an immediate cancellation, `plan` is null and `allowance` is what the plan earned until then. Gate on `plan`.
 
 `billing_subscription.plan_history` stores the plans and their start times. Where the times come from:
@@ -656,9 +662,9 @@ Stripe prorates the price by time, so the allowance is prorated the same way. `i
 | Change | Time |
 |--------|------|
 | A subscription starts | `start_date` of the subscription |
-| Its plan changes | `period.start` of the proration invoice items Stripe creates for the change. This is the second Stripe bills the change from, also when a webhook is late or `reconcile` finds the change days later |
-| Its plan changes without a proration, for example in the Dashboard with proration turned off | the time of the sync that sees it |
-| It ends | `ended_at` |
+| Its plan changes | `period.start` of the proration invoice items Stripe creates for the change. This is the second Stripe bills the change from, also when a webhook is late or `reconcile` finds the change days later. If the key may not read invoice items, it is the time of the sync that sees the change |
+| Its plan changes without a proration, for example in the Dashboard with proration turned off | the time of the sync that sees it. Stripe then does not adjust the fee, so a downgrade made this way takes away units that were paid for. Leave proration on |
+| It ends | `ended_at`, or the start of its last period when the invoice for that period was not paid |
 | A trial pauses | `trial_end` |
 
 `allowance: "full"` in the config turns this off: every month then has the whole `includedUnits` of the current plan. A customer who joins on the last day of a month pays for one day and gets a month's units.

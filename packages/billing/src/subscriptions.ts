@@ -140,24 +140,27 @@ async function storeSubscription(
 
   const now = ctx.now?.() ?? new Date();
   const [stored] = await ctx.db
-    .select({ pastDueSince: billingSubscription.pastDueSince, planHistory: billingSubscription.planHistory })
+    .select()
     .from(billingSubscription)
     .where(eq(billingSubscription.stripeSubscriptionId, sub.id));
   // Only past_due has a grace period; unpaid gives no paid plan by design (#7).
   const pastDueSince = sub.status === "past_due" ? await firstUnpaidAt(ctx, sub, stored?.pastDueSince ?? null, now) : null;
 
-  const planHistory = await updatePlanHistory(ctx, sub, stored?.planHistory ?? [], planKey, (price) => planKeyForPrice(ctx.config, price), now);
+  const basePriceId = baseItem?.price.id ?? null;
+  const currentPeriodStart = fromUnix(baseItem?.current_period_start ?? overageItem?.current_period_start);
+  const current = { planKey, basePriceId, periodStart: currentPeriodStart };
+  const planHistory = await updatePlanHistory(ctx, sub, stored, current, (price) => planKeyForPrice(ctx.config, price), now);
 
   const facts = {
     stripeCustomerId: customerId ?? "",
     status: sub.status,
     planKey,
     planHistory,
-    basePriceId: baseItem?.price.id ?? null,
+    basePriceId,
     overagePriceId: overageItem?.price.id ?? null,
     billingInterval: baseItem?.price.recurring?.interval ?? overageItem?.price.recurring?.interval ?? null,
     billingIntervalCount: baseItem?.price.recurring?.interval_count ?? overageItem?.price.recurring?.interval_count ?? null,
-    currentPeriodStart: fromUnix(baseItem?.current_period_start ?? overageItem?.current_period_start),
+    currentPeriodStart,
     currentPeriodEnd: fromUnix(baseItem?.current_period_end ?? overageItem?.current_period_end),
     cancelAt: fromUnix(sub.cancel_at),
     endedAt: fromUnix(sub.ended_at),

@@ -8,7 +8,7 @@ export interface BillingStatus {
   plan: string | null;
   /** What the plan includes in a full month. 0 when `plan` is null. */
   includedUnits: number;
-  /** The units for this calendar month. Less than `includedUnits` when the plan started, changed or ended in it. */
+  /** The units for this calendar month. Differs from `includedUnits` when the plan started, changed or ended in it. */
   allowance: number;
   /** True when a paid plan applies, also inside the grace period. */
   paid: boolean;

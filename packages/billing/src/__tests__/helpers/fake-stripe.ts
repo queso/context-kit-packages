@@ -248,6 +248,8 @@ export class FakeStripe {
         id,
         customer: spec.customer,
         status,
+        billing_reason: "subscription_cycle",
+        ...(finalizedAt === null ? {} : { created: finalizedAt }),
         status_transitions: { finalized_at: finalizedAt, marked_uncollectible_at: null, paid_at: null, voided_at: null },
         parent: {
           type: "subscription_details",

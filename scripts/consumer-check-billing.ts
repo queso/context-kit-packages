@@ -214,6 +214,8 @@ async function checkUsage(sql: SQL) {
   check(got[2] === "run_3 10 pending", "a run whose plan ended meanwhile is billed under the plan that let it in", got);
   check(got[3] === "run_4 0 skipped", "a run of last month counts against last month's allowance", got);
   check(got[4] === "run_5 10 pending", "overage starts at the allowance of the month the account joined in", got);
+  // 260 credits on an allowance of 250 were billed as 10 of overage. Of the next 60, 50 fit in the 300 it has now.
+  check(got[5] === "run_6 10 pending", "a larger allowance is used up before more overage is billed", got);
 }
 
 async function checkHttp(sql: SQL) {

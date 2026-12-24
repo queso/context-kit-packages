@@ -38,8 +38,8 @@ interface EntitlementBase {
   subscription: EntitlementSubscription | null;
   /**
    * The units the subject may use in the current UTC calendar month. Compare the
-   * month's usage with this, not with `includedUnits`: it is less in a month in
-   * which the plan started, changed or ended (see `allowance` in the config).
+   * month's usage with this, not with `includedUnits`: it differs in a month
+   * in which the plan started, changed or ended (see `allowance` in the config).
    */
   allowance: number;
 }

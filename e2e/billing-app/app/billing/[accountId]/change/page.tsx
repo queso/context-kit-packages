@@ -26,7 +26,7 @@ export default async function ChangePlanPage(props: {
       <p>
         Change from {preview.fromPlan} to {preview.toPlan} now. Your next invoice changes by{" "}
         {amount.format(preview.prorationAmount / 100)} for the rest of this month, and you
-        have {preview.allowance} credits this month, of which {unitsUsed} are used.
+        have {preview.allowance} credits this month, of which {unitsUsed} are used, not counting overage.
       </p>
       <input type="hidden" name="accountId" value={account.id} />
       <button name="plan" value={preview.toPlan}>

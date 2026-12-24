@@ -2,108 +2,131 @@ import type Stripe from "stripe";
 import { monthStartUtc, type PlanStretch } from "./allowance.js";
 import type { BillingContext } from "./types.js";
 
-interface Proration {
-  at: Date;
-  /** Plan of the credited price. Undefined when Stripe listed no credit. */
-  from?: string | null;
-  /** Plan of the charged price. */
-  to?: string | null;
+/** What the last sync stored about a subscription. */
+export interface StoredPlan {
+  planHistory: PlanStretch[];
+  status: string;
+  basePriceId: string | null;
+  syncedAt: Date;
 }
 
+/** What Stripe says about its plan now. */
+export interface CurrentPlan {
+  planKey: string | null;
+  basePriceId: string | null;
+  periodStart: Date | null;
+}
+
+const fromUnix = (seconds: number) => new Date(seconds * 1000);
+const time = (s: PlanStretch) => Date.parse(s.from);
+const stretch = (plan: string | null, from: Date): PlanStretch => ({ plan, from: from.toISOString() });
+
 /**
- * The plan changes Stripe has prorated on a subscription since `since`, oldest
- * first. A change leaves two invoice items, a credit for the old price and a
- * charge for the new one, and both periods start at the moment Stripe bills the
- * change from. A subscription has no such field itself.
+ * The plan changes Stripe has prorated on a subscription, oldest first, and the
+ * plan before the first of them. A change leaves two invoice items, a credit
+ * for the old price and a charge for the new one, and both periods start at the
+ * moment Stripe bills the change from. A subscription has no such field itself.
+ * Items for a price that is not a plan (an add-on, the overage) are left out.
  *
- * Empty when Stripe refuses the request (a restricted key without the
- * permission): the caller then uses the current time, and the sync goes on.
+ * Empty when Stripe refuses the request, for example for a restricted key
+ * without the permission: a refusal must not stop the sync. A change is then
+ * dated to the sync that sees it, until a later sync can read the items.
  */
 async function proratedChanges(
   ctx: BillingContext,
   sub: Stripe.Subscription,
   since: Date,
   planOf: (price: Stripe.Price) => string | null
-): Promise<Proration[]> {
-  const customer = typeof sub.customer === "string" ? sub.customer : sub.customer.id;
-  const changes = new Map<number, Proration>();
+): Promise<{ before: string | undefined; changes: PlanStretch[] }> {
+  const credits: PlanStretch[] = [];
+  const charges: PlanStretch[] = [];
   try {
     for await (const item of ctx.stripe.invoiceItems.list({
-      customer,
+      customer: typeof sub.customer === "string" ? sub.customer : sub.customer.id,
       created: { gte: Math.floor(since.getTime() / 1000) },
       limit: 100,
       expand: ["data.pricing.price_details.price"],
     })) {
       if (!item.proration || item.amount === 0 || item.parent?.subscription_details?.subscription !== sub.id) continue;
       const price = item.pricing?.price_details?.price;
-      if (!price || typeof price === "string" || price.recurring?.usage_type === "metered") continue;
-      const change = changes.get(item.period.start) ?? { at: new Date(item.period.start * 1000) };
-      change[item.amount < 0 ? "from" : "to"] = planOf(price);
-      changes.set(item.period.start, change);
+      const plan = price && typeof price !== "string" ? planOf(price) : null;
+      if (plan !== null) (item.amount < 0 ? credits : charges).push(stretch(plan, fromUnix(item.period.start)));
     }
   } catch (err) {
     const status = (err as { statusCode?: unknown } | null)?.statusCode;
-    if (status !== 400 && status !== 403) throw err;
-    return [];
+    if (status !== 400 && status !== 403 && status !== 404) throw err;
+    return { before: undefined, changes: [] };
   }
-  return [...changes.values()].filter((c) => c.to !== undefined).sort((a, b) => a.at.getTime() - b.at.getTime());
+  const oldestFirst = (a: PlanStretch, b: PlanStretch) => time(a) - time(b);
+  return { before: credits.sort(oldestFirst)[0]?.plan ?? undefined, changes: charges.sort(oldestFirst) };
 }
 
 /** Adds an entry, in place of any at or after its time. */
-function append(history: PlanStretch[], plan: string | null, from: Date): PlanStretch[] {
-  const kept = history.filter((s) => Date.parse(s.from) < from.getTime());
-  return kept.at(-1)?.plan === plan ? kept : [...kept, { plan, from: from.toISOString() }];
+function append(history: PlanStretch[], entry: PlanStretch): PlanStretch[] {
+  const kept = history.filter((s) => time(s) < time(entry));
+  return kept.length > 0 && kept.at(-1)!.plan === entry.plan ? kept : [...kept, entry];
 }
 
 /** Drops what ended before the previous calendar month. */
 function prune(history: PlanStretch[], now: Date): PlanStretch[] {
   const cutoff = monthStartUtc(now, -1).getTime();
-  return history.filter((_, i) => i === history.length - 1 || Date.parse(history[i + 1]!.from) > cutoff);
+  return history.filter((_, i) => i === history.length - 1 || time(history[i + 1]!) > cutoff);
+}
+
+/**
+ * When an ended subscription stopped counting: `ended_at`, or the start of its
+ * last period when the invoice for that period was not paid. An invoice made
+ * by the cancellation itself is for something else.
+ */
+function endOf(sub: Stripe.Subscription, periodStart: Date | null, now: Date): Date {
+  const ended = sub.ended_at ?? Math.floor(now.getTime() / 1000);
+  const invoice = typeof sub.latest_invoice === "object" ? sub.latest_invoice : null;
+  const forPeriod = invoice && invoice.created < ended && ["subscription_create", "subscription_cycle"].includes(invoice.billing_reason ?? "");
+  return forPeriod && invoice.status !== "paid" && periodStart ? periodStart : fromUnix(ended);
 }
 
 /**
  * Brings a subscription's plan history up to date with its state in Stripe.
- * `stored` is what the last sync wrote and `plan` the plan it is on now. A
- * repeated or late sync of the same state returns the same history.
+ * Every sync reads the prorations again, so a repeated, late or missed one ends
+ * with the same history.
  *
- * - A new subscription starts at `start_date`, which is what Stripe bills from.
- *   An `incomplete` one is not paid yet, so it has no history until it is.
+ * - A subscription starts at `start_date`, which is what Stripe bills from. An
+ *   `incomplete` one is not paid yet, so it has no history until it is.
  * - A plan change starts where its proration starts. Without a proration (a
  *   change made with proration turned off, or a trial) it starts now.
- * - An ended one stops at `ended_at`, a paused trial at `trial_end`.
+ * - An ended one stops as endOf says, a paused trial at `trial_end`.
  */
 export async function updatePlanHistory(
   ctx: BillingContext,
   sub: Stripe.Subscription,
-  stored: PlanStretch[],
-  plan: string | null,
+  stored: StoredPlan | undefined,
+  current: CurrentPlan,
   planOf: (price: Stripe.Price) => string | null,
   now: Date
 ): Promise<PlanStretch[]> {
-  if (sub.status === "incomplete" || sub.status === "incomplete_expired") return stored;
-  const ended = sub.status === "canceled" || sub.status === "paused";
-  const last = stored.at(-1);
-  if (ended && last && last.plan === null) return stored;
-  if (!last && sub.status === "canceled") {
-    // First seen after it ended. If its last invoice was not paid, it may never have started.
-    const invoice = sub.latest_invoice;
-    if (!invoice || typeof invoice === "string" || invoice.status !== "paid") return stored;
-  }
+  let known = stored?.planHistory ?? [];
+  if (sub.status === "incomplete" || sub.status === "incomplete_expired") return known;
+  const previousMonth = monthStartUtc(now, -1);
+  if (known.length > 0 && sub.ended_at && fromUnix(sub.ended_at) < previousMonth) return known;
+  // Its last invoice can be paid after it ended, which moves the end.
+  if (stored?.status === "canceled" && known.at(-1)?.plan === null) known = known.slice(0, -1);
 
-  let history = stored;
-  if (!last || last.plan !== plan) {
-    const started = new Date(sub.start_date * 1000);
-    const known = last ? new Date(last.from) : started;
-    const previousMonth = monthStartUtc(now, -1);
-    const changes = await proratedChanges(ctx, sub, known > previousMonth ? known : previousMonth, planOf);
-    if (!last) {
-      const first = changes[0];
-      history = append([], first ? (first.from ?? null) : plan, started);
-    }
-    for (const change of changes) history = append(history, change.to!, change.at);
-    if (history.at(-1)?.plan !== plan) history = append(history, plan, now);
-  }
-  if (sub.status === "canceled") history = append(history, null, sub.ended_at ? new Date(sub.ended_at * 1000) : now);
-  if (sub.status === "paused") history = append(history, null, sub.trial_end ? new Date(sub.trial_end * 1000) : now);
+  const started = fromUnix(sub.start_date);
+  // Every change before the last sync is known. The previous month is read again,
+  // for a change that sync could not date.
+  const since = known.length === 0 ? started : stored!.syncedAt < previousMonth ? stored!.syncedAt : previousMonth;
+  const { before, changes } = await proratedChanges(ctx, sub, since, planOf);
+
+  let first = known.length > 0 ? known : [stretch(before ?? current.planKey, started)];
+  // The price is the same, so its plan was added to the config or renamed.
+  const relabel = known.length > 0 && stored!.basePriceId === current.basePriceId && stored!.status !== "paused" && stored!.status !== "canceled";
+  if (relabel) first = [...known.slice(0, -1), { ...known.at(-1)!, plan: current.planKey }];
+
+  // Stripe's entries come last at the same time, so they win.
+  const all = [...first, ...changes].sort((a, b) => time(a) - time(b));
+  let history = all.reduce(append, [] as PlanStretch[]);
+  if (sub.status === "canceled") return prune(append(history, stretch(null, endOf(sub, current.periodStart, now))), now);
+  if (sub.status === "paused") return prune(append(history, stretch(null, sub.trial_end ? fromUnix(sub.trial_end) : now)), now);
+  if (history.at(-1)!.plan !== current.planKey) history = append(history, stretch(current.planKey, now));
   return prune(history, now);
 }

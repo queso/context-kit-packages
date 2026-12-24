@@ -145,7 +145,7 @@ describe("changePlan", () => {
 
   test("a re-sync that fails after the change does not report the change as failed", async () => {
     await subscribed();
-    fake.failNext((r) => r.method === "GET" && r.path === "/v1/subscriptions/sub_1");
+    fake.failNext((r) => updates().length > 0 && r.method === "GET" && r.path === "/v1/subscriptions/sub_1");
     expect(await changePlan(ctx, { subjectId: "100", plan: "team", unitsUsed: 0 })).toEqual({
       subscriptionId: "sub_1",
       fromPlan: "pro",

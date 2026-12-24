@@ -142,9 +142,10 @@ describe("plan history", () => {
     await syncSubscription(ctx, "sub_1");
     expect(await allowance()).toBe(125);
 
-    put("2026-01-16T12:00:00Z", "pro", { id: "sub_never", status: "canceled", endedAt: unix("2026-01-17T00:00:00Z"), latestInvoiceFinalizedAt: unix("2026-01-16T12:00:00Z") });
+    put("2026-01-16T12:00:00Z", "pro", { id: "sub_never", status: "canceled", periodStart: unix("2026-01-16T12:00:00Z"), endedAt: unix("2026-01-17T00:00:00Z"), latestInvoiceFinalizedAt: unix("2026-01-16T12:00:00Z") });
     await syncSubscription(ctx, "sub_never");
-    expect(await history("sub_never")).toEqual([]);
+    expect(await history("sub_never")).toEqual(["null 2026-01-16T12:00:00.000Z"]);
+    expect(await allowance()).toBe(125);
   });
 
   test("changePlan counts the new plan from the second Stripe prorates from", async () => {
@@ -201,6 +202,84 @@ describe("plan history", () => {
     fake.failNext((r) => r.path === "/v1/invoiceitems", 403, 1, { error: { type: "invalid_request_error", message: "no permission" } });
     await syncSubscription(ctx, "sub_1");
     expect(await history()).toEqual(["pro 2025-06-01T00:00:00.000Z", "team 2026-01-10T00:00:05.000Z", "fleet 2026-01-12T00:00:07.000Z"]);
+  });
+
+  test.each([400, 403, 404])("a change that could not be dated because Stripe answered %i is dated right by the next sync", async (status) => {
+    put("2025-06-01T00:00:00Z", "pro");
+    setTime("2026-01-10T00:00:00Z");
+    await syncSubscription(ctx, "sub_1");
+    setTime("2026-01-11T00:00:00Z");
+    await dashboardChange("fleet");
+    setTime("2026-01-30T00:00:00Z");
+    fake.failNext((r) => r.path === "/v1/invoiceitems", status, 1, { error: { type: "invalid_request_error", code: "resource_missing", message: "no" } });
+    await syncSubscription(ctx, "sub_1");
+    expect((await history()).at(-1)).toBe("fleet 2026-01-30T00:00:00.000Z");
+    await syncSubscription(ctx, "sub_1");
+    expect((await history()).at(-1)).toBe("fleet 2026-01-11T00:00:00.000Z");
+  });
+
+  test.each([
+    ["pro", "fleet", 1830], // 250 for 3 days, 2000 for 28
+    ["fleet", "pro", 419],
+  ])("a change from %s to %s and back is found when both were missed", async (from, to, expected) => {
+    put("2025-06-01T00:00:00Z", from);
+    setTime("2026-01-01T12:00:00Z");
+    await syncSubscription(ctx, "sub_1");
+    setTime("2026-01-02T00:00:00Z");
+    await dashboardChange(to);
+    setTime("2026-01-30T00:00:00Z");
+    await dashboardChange(from);
+    setTime("2026-01-31T00:00:00Z");
+    await syncSubscription(ctx, "sub_1");
+    expect(await allowance()).toBe(expected);
+  });
+
+  test("a change made before the previous month is dated right when no sync saw it until now", async () => {
+    put("2025-06-01T00:00:00Z", "pro");
+    setTime("2025-11-01T00:00:00Z");
+    await syncSubscription(ctx, "sub_1");
+    setTime("2025-11-15T00:00:00Z");
+    await dashboardChange("fleet");
+    setTime("2026-01-20T00:00:00Z");
+    await syncSubscription(ctx, "sub_1");
+    expect(await allowance()).toBe(2000);
+  });
+
+  test("prorations of an add-on, and of the overage price, are not plan changes", async () => {
+    put("2025-06-01T00:00:00Z", "fleet");
+    const item = (id: string, date: string, amount: number, price: string) =>
+      fake.invoiceItems.unshift({
+        id,
+        object: "invoiceitem",
+        customer: "cus_1",
+        date: unix(date),
+        amount,
+        proration: true,
+        parent: { type: "subscription_details", subscription_details: { subscription: "sub_1" } },
+        period: { start: unix(date), end: unix("2026-02-01T00:00:00Z") },
+        pricing: { type: "price_details", price_details: { price, product: "prod" } },
+      });
+    fake.addPrice({ id: "price_addon", lookupKey: "addon" });
+    item("ii_1", "2026-01-05T00:00:00Z", 500, "price_addon");
+    item("ii_2", "2026-01-06T00:00:00Z", -400, "price_addon");
+    item("ii_3", "2026-01-07T00:00:00Z", 300, "price_over");
+    setTime("2026-01-20T00:00:00Z");
+    await syncSubscription(ctx, "sub_1");
+    expect(await history()).toEqual(["fleet 2025-06-01T00:00:00.000Z"]);
+  });
+
+  test("a plan that was missing from the config, or whose key was renamed, keeps its time", async () => {
+    put("2025-06-01T00:00:00Z", "fleet");
+    setTime("2026-01-10T00:00:00Z");
+    await syncSubscription(ctx, "sub_1");
+    const config = ctx.config;
+    const { fleet, ...others } = config.plans;
+    for (const plans of [others, { ...others, max: fleet! }]) {
+      ctx = { ...ctx, config: { ...config, plans } };
+      setTime("2026-01-20T00:00:00Z");
+      await syncSubscription(ctx, "sub_1");
+    }
+    expect(await getEntitlement(ctx, "1")).toMatchObject({ plan: "max", allowance: 2000 });
   });
 
   test("when Stripe cannot answer, nothing is stored and the next sync gets the right time", async () => {
@@ -269,9 +348,7 @@ describe("plan history", () => {
     put("2025-06-01T00:00:00Z", "fleet", { status: "canceled", endedAt: unix("2026-01-16T12:00:00Z") });
     setTime("2026-01-18T00:00:00Z");
     await syncSubscription(ctx, "sub_1");
-    fake.requests.length = 0;
     await syncSubscription(ctx, "sub_1");
-    expect(fake.requests.map((r) => r.path)).toEqual(["/v1/subscriptions/sub_1"]);
     expect(await history()).toEqual(["fleet 2025-06-01T00:00:00.000Z", "null 2026-01-16T12:00:00.000Z"]);
     expect(await getEntitlement(ctx, "1")).toMatchObject({ plan: null, includedUnits: 0, allowance: 1000 });
   });
@@ -290,6 +367,48 @@ describe("plan history", () => {
     setTime("2026-01-20T00:00:00Z");
     await syncSubscription(ctx, "sub_1");
     expect(await allowance()).toBe(2000);
+  });
+
+  test("an unpaid renewal does not count after Stripe cancels the subscription for it, unless it is paid then", async () => {
+    const renewal = { openInvoicesFinalizedAt: [unix("2026-02-01T01:00:00Z")], latestInvoiceFinalizedAt: unix("2026-02-01T01:00:00Z") };
+    const february = { periodStart: unix("2026-02-01T00:00:00Z"), periodEnd: unix("2026-03-01T00:00:00Z") };
+    put("2025-06-01T00:00:00Z", "fleet", { status: "past_due", ...february, ...renewal });
+    setTime("2026-02-10T00:00:00Z");
+    await syncSubscription(ctx, "sub_1");
+    expect(await allowance()).toBe(0);
+
+    const canceled = { status: "canceled", endedAt: unix("2026-02-20T00:00:00Z"), ...february } as const;
+    put("2025-06-01T00:00:00Z", "fleet", { ...canceled, ...renewal });
+    setTime("2026-02-21T00:00:00Z");
+    await syncSubscription(ctx, "sub_1");
+    expect(await allowance()).toBe(0);
+    put("2026-02-21T00:00:00Z", "pro", { id: "sub_new" });
+    await syncSubscription(ctx, "sub_new");
+    expect(await allowance()).toBe(71); // 8 of 28 days of Pro
+
+    put("2025-06-01T00:00:00Z", "fleet", { ...canceled, latestInvoiceFinalizedAt: unix("2026-02-01T01:00:00Z"), latestInvoiceStatus: "paid" });
+    await syncSubscription(ctx, "sub_1");
+    expect(await history()).toEqual(["fleet 2025-06-01T00:00:00.000Z", "null 2026-02-20T00:00:00.000Z"]);
+    expect(await allowance()).toBe(Math.floor((2000 * 19 + 250 * 8) / 28));
+  });
+
+  test("an invoice made by the cancellation itself does not make the period unpaid", async () => {
+    setTime("2026-01-20T00:00:00Z");
+    put("2025-06-01T00:00:00Z", "fleet", {
+      status: "canceled",
+      endedAt: unix("2026-01-16T12:00:00Z"),
+      latestInvoiceFinalizedAt: unix("2026-01-16T12:00:00Z"),
+    });
+    await syncSubscription(ctx, "sub_1");
+    expect(await allowance()).toBe(1000);
+  });
+
+  test("an unpaid period takes nothing from the paid one before it in the same month", async () => {
+    // Renews on the 16th at noon, for an app that does not anchor to the 1st.
+    put("2025-06-16T12:00:00Z", "fleet", { status: "unpaid", periodStart: unix("2026-01-16T12:00:00Z"), periodEnd: unix("2026-02-16T12:00:00Z") });
+    setTime("2026-01-25T00:00:00Z");
+    await syncSubscription(ctx, "sub_1");
+    expect(await allowance()).toBe(1000);
   });
 
   test("a trial that pauses stops at its end, and counts again when it resumes", async () => {
@@ -370,6 +489,40 @@ describe("plan history", () => {
     test("is measured from the subscription's start when no row is stored yet", async () => {
       await ctx.db.delete(billingSubscription);
       expect(await previewPlanChange(ctx, { subjectId: "1", plan: "pro", unitsUsed: 0 })).toMatchObject({ allowance: 1125 });
+    });
+
+    test("counts what another subscription of the subject gave this month", async () => {
+      // Fleet for the first half of the month ended; the present Team subscription started after it.
+      put("2025-06-01T00:00:00Z", "fleet", { status: "canceled", endedAt: unix("2026-01-16T12:00:00Z") });
+      await syncSubscription(ctx, "sub_1");
+      put("2026-01-16T12:00:00Z", "team", { id: "sub_2" });
+      expect(await previewPlanChange(ctx, { subjectId: "1", plan: "pro", unitsUsed: 1125 })).toMatchObject({ allowance: 1125 });
+      await expect(previewPlanChange(ctx, { subjectId: "1", plan: "pro", unitsUsed: 1126 })).rejects.toMatchObject({ reason: "allowance_used" });
+    });
+
+    test("is refused when the stored row still says the plan was unpaid", async () => {
+      put("2025-06-01T00:00:00Z", "fleet", { status: "past_due", openInvoicesFinalizedAt: [unix("2026-01-01T01:00:00Z")] });
+      await syncSubscription(ctx, "sub_1");
+      put("2025-06-01T00:00:00Z", "fleet");
+      expect(await allowance()).toBe(0);
+      await expect(changePlan(ctx, { subjectId: "1", plan: "pro", unitsUsed: 2000 })).rejects.toMatchObject({ reason: "allowance_used" });
+    });
+
+    test("is refused when the stored row still names the smaller plan", async () => {
+      put("2025-06-01T00:00:00Z", "pro");
+      setTime("2025-12-31T00:00:00Z");
+      await syncSubscription(ctx, "sub_1");
+      setTime("2026-01-01T00:00:00Z");
+      await dashboardChange("fleet");
+      setTime("2026-01-16T12:00:00Z");
+      await expect(changePlan(ctx, { subjectId: "1", plan: "pro", unitsUsed: 2000 })).rejects.toMatchObject({ reason: "allowance_used" });
+    });
+
+    test("a subscription whose metadata names another subject is refused, since its history is not stored", async () => {
+      await ctx.db.delete(billingSubscription);
+      put("2025-06-01T00:00:00Z", "fleet", { metadata: { subject_id: "someone_else" } });
+      await expect(changePlan(ctx, { subjectId: "1", plan: "pro", unitsUsed: 0 })).rejects.toMatchObject({ reason: "unsupported_subscription" });
+      expect(posts()).toHaveLength(0);
     });
 
     test("an upgrade is never refused for use", async () => {

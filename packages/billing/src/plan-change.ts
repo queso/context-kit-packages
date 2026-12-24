@@ -1,7 +1,7 @@
 import { eq } from "drizzle-orm";
 import type Stripe from "stripe";
 import { resolvePricesByLookupKey } from "./checkout.js";
-import { proratedAllowance, type Holding } from "./allowance.js";
+import { proratedAllowance } from "./allowance.js";
 import { lookupKeyForPlan, UnknownPlanError } from "./config.js";
 import { holdingOf } from "./entitlement.js";
 import { assertSubjectId, getCustomerId } from "./customers.js";
@@ -41,7 +41,7 @@ export interface PlanChangeInput {
   plan: string;
   /**
    * Units the subject has used in the current UTC calendar month, from the app's
-   * ledger. A downgrade gives money back for the rest of the month, so it is
+   * ledger, without those already recorded as overage (`getOverage`). A downgrade gives money back for the rest of the month, so it is
    * refused as `allowance_used` when more was used than the subject would then
    * have paid for. An upgrade is never refused for this.
    */
@@ -130,22 +130,21 @@ const CHANGEABLE = new Set<string>(["active", "trialing"]);
 
 /** This month's allowance before a change of `sub` to `plan`, and after it if it is made now. */
 async function allowances(ctx: BillingContext, db: BillingDb, input: PlanChangeInput, sub: Stripe.Subscription, fromPlan: string | null) {
-  const now = ctx.now?.() ?? new Date();
   const units = (plan: string | null) => (plan === null ? 0 : ctx.config.plans[plan]!.includedUnits);
   if (ctx.config.allowance === "full") return { before: units(fromPlan), after: units(input.plan) };
 
+  // The stored row can lag behind Stripe, and a wrong history would let a
+  // downgrade through or refuse one.
+  await syncSubscription({ ...ctx, db }, sub.id);
   const rows = await db.select().from(billingSubscription).where(eq(billingSubscription.subjectId, input.subjectId));
-  const others = rows.filter((r) => r.stripeSubscriptionId !== sub.id).map((r) => holdingOf(ctx.config, r, now));
-  const row = rows.find((r) => r.stripeSubscriptionId === sub.id);
-  // Without a row, its first webhook has not arrived yet.
-  const current: Holding = row
-    ? holdingOf(ctx.config, row, now)
-    : { history: [{ plan: fromPlan, from: new Date(sub.start_date * 1000).toISOString() }], cancelAt: null, unpaidFrom: null };
-  const changed: Holding = { ...current, history: [...current.history, { plan: input.plan, from: now.toISOString() }] };
-  return {
-    before: proratedAllowance(ctx.config, [...others, current], now),
-    after: proratedAllowance(ctx.config, [...others, changed], now),
-  };
+  const now = ctx.now?.() ?? new Date();
+  const holdings = rows.map((row) => ({ id: row.stripeSubscriptionId, ...holdingOf(ctx.config, row, now) }));
+  if (!holdings.some((h) => h.id === sub.id)) {
+    throw new PlanChangeError("unsupported_subscription", `cannot change the plan of ${sub.id}: its metadata in Stripe names another subject`);
+  }
+  const change = { plan: input.plan, from: now.toISOString() };
+  const changed = holdings.map((h) => (h.id === sub.id ? { ...h, history: [...h.history, change] } : h));
+  return { before: proratedAllowance(ctx.config, holdings, now), after: proratedAllowance(ctx.config, changed, now) };
 }
 
 /** Finds what a change would touch, from Stripe rather than the local rows, which can lag behind it. */
@@ -287,8 +286,8 @@ export async function changePlan(ctx: BillingContext, input: PlanChangeInput): P
     });
   } catch (err) {
     if (err instanceof PlanChangeError && err.reason === "current_plan") await refreshStaleRows(ctx, input);
-    // Once Stripe made the change, a failing commit (nothing was written in the
-    // transaction) must not report it as failed.
+    // Once Stripe made the change, a failing commit (only a sync from before the
+    // change was written in the transaction) must not report it as failed.
     if (!changed) throw err;
   }
 

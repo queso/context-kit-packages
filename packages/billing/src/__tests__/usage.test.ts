@@ -1,12 +1,43 @@
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 import { eq, getTableName } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
-import { computeOverage, enqueueUsage, reportPendingUsage, UsageReportingBlockedError } from "../usage";
+import { computeOverage, enqueueUsage, getOverage, reportPendingUsage, UsageReportingBlockedError } from "../usage";
 import { billingCustomer, billingSubscription, billingUsageReport } from "../schema/postgres";
 import { createTestDb } from "./helpers/db";
 import { FakeStripe } from "./helpers/fake-stripe";
 import { testConfig } from "./helpers/config";
 import type { BillingContext } from "../types";
+
+describe("getOverage", () => {
+  const at = (iso: string) => new Date(iso);
+
+  test("adds up the overage of one subject in the UTC month, whatever became of the rows", async () => {
+    const { db } = await createTestDb();
+    const ctx = { db, stripe: new FakeStripe().client(), config: testConfig } as BillingContext;
+    expect(await getOverage(ctx, "1", at("2026-01-20T00:00:00Z"))).toBe(0);
+    for (const [sourceId, subjectId, value, occurredAt] of [
+      ["before", "1", 1, "2025-12-31T23:59:59Z"],
+      ["first", "1", 10, "2026-01-01T00:00:00Z"],
+      ["none", "1", 0, "2026-01-02T00:00:00Z"],
+      ["last", "1", 100, "2026-01-31T23:59:59Z"],
+      ["after", "1", 1000, "2026-02-01T00:00:00Z"],
+      ["other", "2", 10_000, "2026-01-02T00:00:00Z"],
+    ] as const) {
+      await enqueueUsage(ctx, { sourceId, subjectId, value, occurredAt: at(occurredAt) });
+    }
+    await db.update(billingUsageReport).set({ status: "sent" }).where(eq(billingUsageReport.sourceId, "first"));
+    expect(await getOverage(ctx, "1", at("2026-01-20T00:00:00Z"))).toBe(110);
+  });
+
+  test("an upgrade after overage gives the units it adds before more overage is billed", () => {
+    // Pro used 1000 of 250, so 750 were billed. Fleet from the 20th makes the allowance 927.
+    const usedBefore = 1000 - 750;
+    expect(computeOverage({ allowance: 927, usedBefore, units: 677 })).toBe(0);
+    expect(computeOverage({ allowance: 927, usedBefore, units: 678 })).toBe(1);
+    // Overage already billed, more units, and no change: every unit is overage.
+    expect(computeOverage({ allowance: 250, usedBefore, units: 30 })).toBe(30);
+  });
+});
 
 describe("computeOverage", () => {
   test.each([

@@ -6,7 +6,7 @@ import { getEntitlement } from "./entitlement.js";
 import { getBillingStatus } from "./status.js";
 import { syncSubscription } from "./subscriptions.js";
 import { createWebhookHandler, processEvent } from "./webhooks.js";
-import { enqueueUsage, reportPendingUsage, type UsageRecord } from "./usage.js";
+import { enqueueUsage, getOverage, reportPendingUsage, type UsageRecord } from "./usage.js";
 import { createCheckoutSession, completeCheckout, type CheckoutInput } from "./checkout.js";
 import { createPortalSession } from "./portal.js";
 import { changePlan, previewPlanChange, type PlanChangeInput } from "./plan-change.js";
@@ -32,6 +32,7 @@ export { syncSubscription, syncCustomerSubscriptions, type SyncResult } from "./
 export { createWebhookHandler, processEvent, processEventNotification, type EventOutcome, type WebhookHandlerOptions } from "./webhooks.js";
 export {
   computeOverage,
+  getOverage,
   enqueueUsage,
   reportPendingUsage,
   isDuplicateIdentifierError,
@@ -122,6 +123,8 @@ export function createBilling(options: CreateBillingOptions) {
     processEvent: (event: Stripe.Event) => processEvent(ctx, event),
     /** Pass `db: tx` to enqueue inside the transaction that writes your own usage record. */
     enqueueUsage: (record: UsageRecord, db?: BillingDb) => enqueueUsage(db ? { ...ctx, db } : ctx, record),
+    /** Units recorded as overage in the month of `at`. Subtract them from the month's usage. Pass `db: tx` inside a transaction. */
+    getOverage: (subjectId: string, at: Date, db?: BillingDb) => getOverage(db ? { db } : ctx, subjectId, at),
     reportPendingUsage: (opts?: { limit?: number }) => reportPendingUsage(ctx, opts),
     reconcile: (opts?: { repairCustomers?: boolean }) => reconcile(ctx, opts),
     /** The Route Handler for both webhook destinations. Throws on a request when `webhookSecret` is not set. */
