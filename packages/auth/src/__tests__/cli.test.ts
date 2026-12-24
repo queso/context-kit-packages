@@ -37,15 +37,17 @@ export const auth = createAuth({ db, dialect: "sqlite", disableSignUp: true });
 
 afterAll(() => rmSync(app, { recursive: true, force: true }));
 
+const env = {
+  ...process.env,
+  BETTER_AUTH_SECRET: "test-secret-at-least-32-chars-long!!",
+  BETTER_AUTH_URL: "http://localhost:3000",
+};
+
 function run(args: string[], stdin = "") {
   const result = Bun.spawnSync(["bun", cli, ...args], {
     cwd: app,
     stdin: Buffer.from(stdin),
-    env: {
-      ...process.env,
-      BETTER_AUTH_SECRET: "test-secret-at-least-32-chars-long!!",
-      BETTER_AUTH_URL: "http://localhost:3000",
-    },
+    env,
   });
   return { code: result.exitCode, out: result.stdout.toString(), err: result.stderr.toString() };
 }
@@ -76,6 +78,46 @@ describe("context-kit-auth create-user", () => {
     const result = run(args);
     expect(result.code).toBe(1);
     expect(result.err).toMatch(message);
+  });
+
+  describe("on a terminal", () => {
+    async function runOnTerminal(email: string, ...answers: string[]) {
+      let screen = "";
+      let sent = 0;
+      const prompts = ["Password: ", "Repeat password: "];
+      const child = Bun.spawn([process.execPath, cli, "create-user", "--email", email], {
+        cwd: app,
+        env,
+        terminal: {
+          cols: 80,
+          rows: 24,
+          data(terminal, data) {
+            screen += Buffer.from(data).toString();
+            while (sent < answers.length && screen.includes(prompts[sent] ?? "\0")) terminal.write(answers[sent++] ?? "");
+          },
+        },
+      });
+      return { code: await child.exited, screen };
+    }
+
+    test("asks for the password twice and does not show it", async () => {
+      // \x7f is Backspace.
+      const result = await runOnTerminal("tty@example.com", "correct horsex\x7f\r", "correct horse\r");
+      expect(result.screen).toContain("Created user tty@example.com");
+      expect(result.screen).not.toContain("correct");
+      expect(result.code).toBe(0);
+    });
+
+    test("creates no user when the two do not match, or on Ctrl-C", async () => {
+      const mismatch = await runOnTerminal("tty2@example.com", "correct horse\r", "correct house\r");
+      expect(mismatch.screen).toContain("The passwords do not match.");
+      expect(mismatch.code).toBe(1);
+      const cancelled = await runOnTerminal("tty2@example.com", "correct\x03");
+      expect(cancelled.screen).toContain("Cancelled.");
+      expect(cancelled.code).toBe(1);
+      const args = ["create-user", "--email", "tty2@example.com", "--password-stdin"];
+      expect(run(args, "correct horse").code).toBe(0);
+    });
   });
 
   test("--help prints the options", () => {

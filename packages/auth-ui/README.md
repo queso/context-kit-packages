@@ -16,11 +16,11 @@ Each release attaches a tarball to a [GitHub release](https://github.com/queso/c
 - `react` >= 18
 - `next` >= 14
 - `react-dom` >= 18
-- `@context-kit/auth` >= 0.3.0. It is required. `package.json` marks it optional only because Bun would otherwise look it up on npm, where it does not exist yet, and fail the install.
+- `@context-kit/auth` ^0.3.0. It is required. `package.json` marks it optional only because Bun would otherwise look it up on npm, where it does not exist yet, and fail the install.
 
 ## Quick Start
 
-Set up [`@context-kit/auth`](https://github.com/queso/context-kit-packages/tree/main/packages/auth#quick-start) first: the auth instance, the route handler and the schema. The steps below are for an app made from [context-kit](https://github.com/queso/context-kit), which has Tailwind CSS v4 and shadcn/ui.
+Set up [`@context-kit/auth`](https://github.com/queso/context-kit-packages/tree/main/packages/auth#quick-start) first: the auth instance, the route handler, the schema and the middleware. The steps below are for an app made from [context-kit](https://github.com/queso/context-kit), which has Tailwind CSS v4 and shadcn/ui.
 
 ### 1. Add the AuthProvider
 
@@ -58,22 +58,7 @@ Without it, any class that your own code does not also use has no CSS, and the f
 
 ### 3. Allow Next.js's inline scripts
 
-context-kit's Content Security Policy is `script-src 'self'`. Next.js puts inline scripts in every page, the browser blocks them, and no client component on the page works, including the sign-in form ([context-kit#12](https://github.com/queso/context-kit/issues/12)). Until that is fixed there, the policy has to allow them. Pick one:
-
-- A [nonce per request](https://nextjs.org/docs/app/guides/content-security-policy) keeps the policy strict. Every page then renders dynamically.
-- `'unsafe-inline'` is a smaller change, and it removes most of the policy's protection against injected scripts. Treat it as temporary.
-
-For `'unsafe-inline'`, change `scriptSrc` in `lib/security-headers.ts`:
-
-```ts
-// Temporary, until https://github.com/queso/context-kit/issues/12 is fixed.
-const scriptSrc =
-  env === "development"
-    ? "script-src 'self' 'unsafe-inline' 'unsafe-eval'"
-    : "script-src 'self' 'unsafe-inline'"
-```
-
-Two tests in `lib/__tests__/security-headers.test.ts` assert the old value and need the same change.
+context-kit's Content Security Policy blocks the inline scripts Next.js puts in every page, and then no client component works, including the sign-in form. [Step 4 of the auth setup](https://github.com/queso/context-kit-packages/tree/main/packages/auth#4-protect-routes-and-allow-nextjss-scripts) fixes that with a nonce per request. Do it before you try the sign-in page.
 
 ### 4. Scaffold the auth pages
 

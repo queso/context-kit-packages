@@ -51,7 +51,7 @@ describe("package.json", () => {
     expect(exports["./cli"]).toBeDefined();
   });
 
-  test("peerDependencies includes react >=18, next >=14, @context-kit/auth >=0.3.0", () => {
+  test("peerDependencies includes react >=18, next >=14, @context-kit/auth ^0.3.0", () => {
     pkg = readJson("package.json");
     const peers = pkg.peerDependencies as Record<string, string>;
     expect(peers).toBeDefined();
@@ -60,7 +60,7 @@ describe("package.json", () => {
     expect(peers["next"]).toBeDefined();
     expect(peers["next"]).toMatch(/>=14/);
     expect(peers["@context-kit/auth"]).toBeDefined();
-    expect(peers["@context-kit/auth"]).toMatch(/>=0\.3\.0/);
+    expect(peers["@context-kit/auth"]).toMatch(/\^0\.3\.0/);
   });
 
   test("dependencies includes react-hook-form, zod, radix-ui packages, cva, clsx, tailwind-merge", () => {

@@ -56,10 +56,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+          fetch-depth: 0 # the whole history, to look for the tagged commit in main's
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: "1.3.11"
+          bun-version: "1.4.3"
 
       - name: Resolve tag and check the package version
         id: tag
@@ -103,6 +104,16 @@ jobs:
             echo "name=$(jq -r .name "$manifest")"
             echo "version=$version"
           } >> "$GITHUB_OUTPUT"
+
+      # Reviewed code only: a tag can be put on any commit, main takes only merged pull requests.
+      - name: Check that the tagged commit is on main
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
+        run: |
+          git fetch origin main
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::$(git rev-parse HEAD) is not on main. Merge it, then tag the merge commit"
+            exit 1
+          fi
 
       - name: Extract release notes from the changelog
         env:
@@ -148,6 +159,7 @@ jobs:
           NAME: ${{ steps.tag.outputs.name }}
           VERSION: ${{ steps.tag.outputs.version }}
           PACK_CHECK_OUT: ${{ runner.temp }}/pack
+          PACK_CHECK_RELEASE: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run) }}
         run: |
           bun scripts/pack-check.ts "$DIR"
           file="$(echo "$NAME" | sed -e 's/^@//' -e 's#/#-#')-$VERSION.tgz"

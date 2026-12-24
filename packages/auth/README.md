@@ -145,61 +145,128 @@ All four helpers take the auth instance and work in Server Components, Route Han
 | `requireSession(auth, options?)` | `{ user, session, expiresAt }` | redirects |
 | `requireUser(auth, options?)` | the user | redirects |
 
-`options` is `{ signInPath?, callbackUrl? }`. A Server Component cannot read its own path, so pass `callbackUrl: "/account"` if the page is not covered by the middleware and you want the user sent back to it. In a Route Handler that serves an API, use `getSession` and return a 401 yourself.
+`options` is `{ signInPath?, callbackUrl? }`. A Server Component cannot read its own path, so pass `callbackUrl: "/account"` if the page is not under the middleware's `protectedRoutes` and you want the user sent back to it. In a Route Handler that serves an API, use `getSession` and return a 401 yourself.
 
 A page under a `loading.tsx`, which context-kit has at the root, starts streaming before `requireUser` runs. The redirect then arrives inside a 200 response and the browser follows it. The page's own content is never sent. The middleware runs earlier and sends a real 302.
 
 Call `requireUser` or `getUser` in every page, Route Handler and Server Action that needs a login, also when the middleware covers the path. The middleware matches URLs, and a Server Action is posted to the URL of whatever page calls it.
 
-### 4. Protect Routes with Middleware
+### 4. Protect Routes and Allow Next.js's Scripts
 
-context-kit has a `middleware.ts` that handles CORS, rate limits and logging for `/api`. Next.js 16 still runs that file, and prints a notice that the name `proxy.ts` replaces it. Four changes add auth to it:
+context-kit's `middleware.ts` handles CORS, rate limits and logging for `/api`. This step makes it check the session too. It also makes it send each page a Content Security Policy with a nonce, because context-kit's own policy, `script-src 'self'`, blocks the inline scripts Next.js puts in every page. Without the nonce no client component works, and that includes a sign-in form ([context-kit#12](https://github.com/queso/context-kit/issues/12)).
 
-1. Add the imports, and create the auth middleware below them:
+**`middleware.ts`**
+
+1. Add the imports:
 
    ```ts
    import { createAuthMiddleware } from "@context-kit/auth/middleware"
    import { auth } from "@/lib/auth"
+   import { buildContentSecurityPolicy } from "@/lib/security-headers"
    ```
+
+2. Run it on every page. Each page needs its own nonce:
+
+   ```ts
+   export const config = {
+     matcher: ["/((?!_next/static|_next/image|favicon.ico).*)"],
+   }
+   ```
+
+3. Above the `middleware` function, add:
 
    ```ts
    const authMiddleware = createAuthMiddleware(auth, {
      protectedRoutes: ["/dashboard", "/api"],
      publicRoutes: ["/api/health", "/api/webhooks"],
    })
-   ```
 
-2. Add the pages to protect to the matcher. The middleware only runs on paths it lists:
+   async function pageMiddleware(request: NextRequest) {
+     const nonce = btoa(crypto.randomUUID())
+     const policy = buildContentSecurityPolicy(process.env.NODE_ENV, nonce)
 
-   ```ts
-   export const config = {
-     matcher: ["/api/:path*", "/dashboard/:path*"],
+     // Next.js reads the nonce from this request header and puts it on its own scripts.
+     const requestHeaders = new Headers(request.headers)
+     requestHeaders.set("Content-Security-Policy", policy)
+     requestHeaders.set("X-Nonce", nonce)
+
+     const response = await authMiddleware(request, { requestHeaders })
+     response.headers.set("Content-Security-Policy", policy)
+     return response
    }
    ```
 
-3. At the top of the `middleware` function, hand pages to the auth middleware. The rest of the function is for `/api`:
+4. Make this the first line of the `middleware` function. The rest of the function is for `/api`:
 
    ```ts
-   if (!request.nextUrl.pathname.startsWith("/api/")) return authMiddleware(request)
+   if (!request.nextUrl.pathname.startsWith("/api/")) return pageMiddleware(request)
    ```
 
-4. Further down, replace `const response = NextResponse.next()`. A 401 then gets the same CORS headers, correlation ID, rate limit and log line as any other API response:
+5. Further down, replace `const response = NextResponse.next()`. A 401 then gets the same CORS headers, correlation ID, rate limit and log line as any other API response:
 
    ```ts
    const response = await authMiddleware(request)
    ```
 
-context-kit's `__tests__/middleware.test.ts` checks the old matcher and sends its requests to `/api/test`, which now needs a login. Update the matcher it expects, and send its requests to `/api/health`.
-
 Keep `export const runtime = "nodejs"`. The auth middleware reads the session from the database.
 
-The rules:
+**`lib/security-headers.ts`**: export `buildContentSecurityPolicy`, give it a `nonce` parameter, and replace its `scriptSrc`:
+
+```ts
+export function buildContentSecurityPolicy(env: string, nonce?: string): string {
+  const scriptSrc = [
+    "script-src 'self'",
+    nonce && `'nonce-${nonce}' 'strict-dynamic'`,
+    env === "development" && "'unsafe-eval'",
+  ]
+    .filter(Boolean)
+    .join(" ")
+```
+
+**`next.config.ts`**: send the policy without a nonce to `/api` only. A browser enforces every policy it gets, so a page must not get both:
+
+```ts
+async headers() {
+  const isPolicy = ({ key }: { key: string }) => key === "Content-Security-Policy"
+  return [
+    { source: "/:path*", headers: getSecurityHeaders().filter((header) => !isPolicy(header)) },
+    { source: "/api/:path*", headers: getSecurityHeaders().filter(isPolicy) },
+  ]
+},
+```
+
+**`app/layout.tsx`**: render pages on each request. A page rendered at build time has no nonce on its scripts:
+
+```tsx
+import { connection } from "next/server"
+```
+
+```tsx
+export default async function RootLayout({
+```
+
+```tsx
+await connection()
+```
+
+The last line goes first in the function body. Every page is then rendered by the server for each request, which is the cost of a nonce.
+
+If you add a `<Script>` of your own, pass it the nonce: `nonce={(await headers()).get("x-nonce") ?? undefined}`.
+
+One test in context-kit's `__tests__/middleware.test.ts` checks the old matcher, so update the matcher it expects. The others send requests to `/api/test`, which now gets a 401, and still pass.
+
+#### `middleware.ts` or `proxy.ts`
+
+Next.js 16 renamed `middleware.ts` to `proxy.ts`. It still runs `middleware.ts` and prints a deprecation notice. The steps above use `middleware.ts` because context-kit has that file and its tests import it. To switch, rename the file to `proxy.ts` and the function to `proxy`, and delete `export const runtime`, which Next.js does not allow in `proxy.ts`. In `__tests__/middleware.test.ts`, import `proxy` from `../proxy` and remove the `runtime` test, or `next build` fails on the old import. Everything else stays the same. An app has one of the two files, never both.
+
+#### Which requests get through
 
 - A page request without a session gets a 302 to `signInPath` (default `/sign-in`), with the original path and query in `?callbackUrl=`.
 - A request under `/api` without a session gets a 401 with `{"error":"Unauthorized"}`.
 - `protectedRoutes` strings match every path that starts with them. `"/dashboard"` also covers `/dashboards`. Use a RegExp for anything narrower.
 - `publicRoutes` strings match on whole path segments. `"/api/webhooks"` opens `/api/webhooks/shopify` and does not open `/api/webhooks-admin`. `"/"` opens the root page only.
 - `signInPath` and `/api/auth` are always open.
+- `authMiddleware(request, { requestHeaders })` forwards those headers to the page in place of the request's own, when it lets the request through.
 
 If auth is all your middleware does, export it directly:
 
@@ -254,15 +321,15 @@ For an app whose users you create yourself, pass `disableSignUp: true` to `creat
 After the migration has run, create the first user from the project root:
 
 ```bash
-bun run context-kit-auth create-user --email you@example.com --name "Your Name" --password-stdin
+bun run context-kit-auth create-user --email you@example.com --name "Your Name"
 ```
 
-Type the password, press Enter, then Ctrl-D. The password shows on the screen as you type. To feed it from a password manager or a file instead, pipe it in: `pass show app/admin | bun run context-kit-auth create-user --email you@example.com --password-stdin`.
+It asks for the password twice and does not show it. To take it from a password manager or a file instead, pipe it in: `pass show app/admin | bun run context-kit-auth create-user --email you@example.com --password-stdin`.
 
 | Option | Description |
 |--------|-------------|
 | `--email <email>` | Required |
-| `--password-stdin` | Read the password from standard input |
+| `--password-stdin` | Read the password from standard input. Required in a script, where there is no terminal to ask on |
 | `--password <password>` | Pass the password as an argument. It ends up in your shell history |
 | `--name <name>` | Display name. Default: the email address |
 | `--auth <file>` | Module that exports `auth`. Default: `lib/auth.ts` or `src/lib/auth.ts` |
@@ -342,7 +409,7 @@ const auth = createAuth({
 |-------------|----------|--------|
 | `@context-kit/auth` | `createAuth`, `toNextJsHandler`, `getSession`, `getUser`, `requireSession`, `requireUser`, `createUser`, all types | Server Components, Route Handlers, Server Actions |
 | `@context-kit/auth/client` | `createAuthClient` | Client Components (`"use client"`) |
-| `@context-kit/auth/middleware` | `createAuthMiddleware`, `MiddlewareConfig` | Next.js Middleware |
+| `@context-kit/auth/middleware` | `createAuthMiddleware`, `MiddlewareConfig`, `MiddlewareInit` | Next.js Middleware |
 | `@context-kit/auth/schema/sqlite` | `user`, `session`, `account`, `verification` tables and relations | `db/schema/sqlite.ts` |
 | `@context-kit/auth/schema/postgres` | `user`, `session`, `account`, `verification` tables and relations | `db/schema/postgres.ts` |
 

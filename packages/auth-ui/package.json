@@ -47,7 +47,7 @@
     "zod": "^4.6.6"
   },
   "peerDependencies": {
-    "@context-kit/auth": ">=0.3.0",
+    "@context-kit/auth": "^0.3.0",
     "next": ">=14.0.0",
     "react": ">=18.0.0",
     "react-dom": ">=18.0.0"

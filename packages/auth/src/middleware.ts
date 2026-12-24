@@ -1,8 +1,8 @@
 import { NextResponse } from "next/server";
-import type { NextRequest } from "next/server";
-import type { AuthInstance, MiddlewareConfig } from "./types";
+import type { NextFetchEvent, NextRequest } from "next/server";
+import type { AuthInstance, MiddlewareConfig, MiddlewareInit } from "./types";
 
-export type { MiddlewareConfig } from "./types";
+export type { MiddlewareConfig, MiddlewareInit } from "./types";
 
 /** Better Auth's default mount point, used when the instance has no basePath. */
 const DEFAULT_AUTH_BASE_PATH = "/api/auth";
@@ -42,7 +42,7 @@ function spellings(pathname: string): string[] {
  * authentication status.
  *
  * - A request outside `protectedRoutes`, or inside `publicRoutes`, continues
- *   via `NextResponse.next()`.
+ *   via `NextResponse.next()`, with `requestHeaders` if you pass them.
  * - So does a request with a valid session.
  * - Otherwise a path under `/api` gets a 401 JSON response, and any other path
  *   a redirect to `signInPath` with the original path and query in `callbackUrl`.
@@ -53,13 +53,17 @@ function spellings(pathname: string): string[] {
 export function createAuthMiddleware(
   auth: AuthInstance,
   config: MiddlewareConfig
-): (request: NextRequest) => Promise<NextResponse> {
+): (request: NextRequest, init?: MiddlewareInit | NextFetchEvent) => Promise<NextResponse> {
   const { protectedRoutes, publicRoutes = [], signInPath = "/sign-in" } = config;
   const authBasePath = auth.options?.basePath ?? DEFAULT_AUTH_BASE_PATH;
   const signInPathname = new URL(signInPath, "http://local.invalid").pathname;
   const openRoutes = [signInPathname, authBasePath, ...publicRoutes];
 
-  return async (request) => {
+  return async (request, init) => {
+    // Next.js passes its event here when the function is exported as the middleware itself.
+    const headers = init && "requestHeaders" in init ? init.requestHeaders : undefined;
+    const proceed = () => (headers ? NextResponse.next({ request: { headers } }) : NextResponse.next());
+
     const url = new URL(request.url);
     const { pathname } = url;
     const paths = spellings(pathname);
@@ -71,14 +75,14 @@ export function createAuthMiddleware(
         typeof pattern === "string" ? path.startsWith(pattern) : testPattern(pattern, path)
       )
     );
-    if (!isProtected) return NextResponse.next();
+    if (!isProtected) return proceed();
 
     const isOpen = paths.every((path) =>
       openRoutes.some((pattern) =>
         typeof pattern === "string" ? isAtOrBelow(path, pattern) : testPattern(pattern, path)
       )
     );
-    if (isOpen) return NextResponse.next();
+    if (isOpen) return proceed();
 
     // disableRefresh: this call cannot send the renewed cookie to the browser,
     // so it must not move the expiry in the database either. See session.ts.
@@ -86,7 +90,7 @@ export function createAuthMiddleware(
       headers: request.headers,
       query: { disableRefresh: true },
     });
-    if (session) return NextResponse.next();
+    if (session) return proceed();
 
     if (paths.some((path) => isAtOrBelow(path, "/api"))) {
       return new NextResponse(JSON.stringify({ error: "Unauthorized" }), {

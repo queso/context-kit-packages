@@ -9,6 +9,7 @@ export type {
   AuthInstance,
   CreateUserInput,
   MiddlewareConfig,
+  MiddlewareInit,
   RequireSessionOptions,
   SessionData,
   PasswordRules,

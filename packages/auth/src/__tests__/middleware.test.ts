@@ -1,4 +1,5 @@
 import { describe, test, expect, mock, beforeAll } from "bun:test";
+import type { NextMiddleware } from "next/server";
 import type { AuthInstance, MiddlewareConfig, SessionData } from "../types";
 
 // Mock next/server before any middleware import so that the module is
@@ -7,8 +8,15 @@ import type { AuthInstance, MiddlewareConfig, SessionData } from "../types";
 beforeAll(() => {
   mock.module("next/server", () => {
     class MockNextResponse extends Response {
-      static next() {
-        return new MockNextResponse(null, { status: 200 });
+      // Like the real one, reports the request headers it forwards as response headers.
+      static next(init?: { request?: { headers?: Headers } }) {
+        const headers = new Headers();
+        const forwarded = init?.request?.headers;
+        if (forwarded) {
+          headers.set("x-middleware-override-headers", [...forwarded.keys()].join(","));
+          forwarded.forEach((value, key) => headers.set(`x-middleware-request-${key}`, value));
+        }
+        return new MockNextResponse(null, { status: 200, headers });
       }
 
       static redirect(url: string, status: number) {
@@ -267,6 +275,52 @@ describe("createAuthMiddleware route rules", () => {
     expect((await run("/api")).status).toBe(401);
     expect((await run("/apiary")).status).toBe(302);
     expect((await run("/%61pi/private")).status).toBe(401);
+  });
+
+  describe("requestHeaders", () => {
+    async function runWith(path: string, session: SessionData | null, init: unknown) {
+      const { createAuthMiddleware } = await import("../middleware");
+      const middleware = createAuthMiddleware(createMockAuth(session), {
+        protectedRoutes: ["/dashboard"],
+        publicRoutes: ["/dashboard/help"],
+      });
+      return middleware(new Request(`http://localhost:3000${path}`) as never, init as never);
+    }
+    const requestHeaders = new Headers({ "content-security-policy": "script-src 'nonce-abc'", cookie: "a=b" });
+
+    test.each([
+      ["an unprotected page", "/sign-in", null],
+      ["a public page", "/dashboard/help", null],
+      ["a signed-in request", "/dashboard", fakeSessionData],
+    ])("reach the app for %s", async (_label, path, session) => {
+      const response = await runWith(path, session, { requestHeaders });
+      expect(response.headers.get("x-middleware-override-headers")).toBe("content-security-policy,cookie");
+      expect(response.headers.get("x-middleware-request-content-security-policy")).toBe("script-src 'nonce-abc'");
+    });
+
+    test("do not let a signed-out request through", async () => {
+      const response = await runWith("/dashboard", null, { requestHeaders });
+      expect(response.status).toBe(302);
+    });
+
+    test("are left alone without the option, also when Next.js passes its event", async () => {
+      class Event {
+        get request() {
+          throw new Error("deprecated");
+        }
+      }
+      for (const init of [undefined, {}, new Event()]) {
+        const response = await runWith("/sign-in", null, init);
+        expect(response.status).toBe(200);
+        expect(response.headers.has("x-middleware-override-headers")).toBe(false);
+      }
+    });
+
+    test("the function has the type Next.js expects of a middleware", async () => {
+      const { createAuthMiddleware } = await import("../middleware");
+      const middleware: NextMiddleware = createAuthMiddleware(createMockAuth(), { protectedRoutes: [] });
+      expect(typeof middleware).toBe("function");
+    });
   });
 
   test("callbackUrl never starts with two slashes", async () => {

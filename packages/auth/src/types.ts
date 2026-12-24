@@ -180,3 +180,16 @@ export interface MiddlewareConfig {
    */
   signInPath?: string;
 }
+
+/**
+ * Second argument of the function `createAuthMiddleware()` returns.
+ */
+export interface MiddlewareInit {
+  /**
+   * Headers the page or Route Handler gets in place of the request's own, when
+   * the request is let through. Start from a copy of `request.headers`, because
+   * a header left out here is removed. Next.js reads the script nonce from the
+   * `Content-Security-Policy` header among these.
+   */
+  requestHeaders?: Headers;
+}

@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Breaking
 
-- Needs `@context-kit/auth` 0.3.0 or later
+- Needs `@context-kit/auth` 0.3.x
 - `SignIn` and `SignUp` no longer pass `callbackURL` to `signIn.email()` and `signUp.email()`. Better Auth rejects some valid paths there, such as `/orders?ids=1,2`, and the form showed that as a wrong password
 - `UserButton` goes to `/sign-in` after signing out, unless you pass `onSignOut`. Set another path with `afterSignOutUrl`
 

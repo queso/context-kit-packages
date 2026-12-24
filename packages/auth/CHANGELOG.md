@@ -16,10 +16,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - `disableSignUp` option for `createAuth()`. The server refuses email sign-up with a 400, and a social sign-in never creates a user
-- `createUser()` and the `context-kit-auth create-user` command, which create a user with an email and password while sign-up is off
+- `createUser()` and the `context-kit-auth create-user` command, which create a user with an email and password while sign-up is off. On a terminal the command asks for the password without showing it
 - `requireSession()` and `requireUser()`, which redirect to the sign-in page when there is no session
+- A second argument for the function `createAuthMiddleware()` returns, `{ requestHeaders }`, which forwards request headers to the page. A Content Security Policy with a script nonce needs it
 - `publicRoutes` option for `createAuthMiddleware()`, for webhook receivers and OAuth callbacks under a protected prefix
-- `CreateUserInput`, `MiddlewareConfig` and `RequireSessionOptions` type exports from the main entry point
+- `CreateUserInput`, `MiddlewareConfig`, `MiddlewareInit` and `RequireSessionOptions` type exports from the main entry point
 
 ### Fixed
 

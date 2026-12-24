@@ -8,6 +8,8 @@
 //
 // Env:
 //   PACK_CHECK_TS_VERSION  TypeScript version for the consumer typecheck (default "7")
+//   PACK_CHECK_RELEASE     "true" when the tarball is about to be released. A README may then no
+//                          longer have <version> in place of the version in its install URL
 //   PACK_CHECK_OUT         keep tarballs and the consumer project here instead of a temp dir
 
 import { $ } from "bun";
@@ -105,12 +107,18 @@ for (const { dir, pkg, tarball, files } of targets) {
   }
 
   // 1b. The README's install command names the release tarballs of this version and of the
-  //     siblings it needs, and no other version's.
+  //     siblings it needs, and no other version's. A package without a release yet may show
+  //     the form of its own URL instead, with <version> as the version.
   const readme = readFileSync(join(root, "packages", dir, "README.md"), "utf8");
   const needed = [pkg.name, ...Object.keys({ ...pkg.dependencies, ...pkg.peerDependencies })];
   const expectedUrls = needed.flatMap((name) => {
     const found = packed.get(name);
-    return found ? [`${RELEASES}${found.dir}-v${found.pkg.version}/${basename(found.tarball)}`] : [];
+    if (!found) return [];
+    const urlOf = (version: string) =>
+      `${RELEASES}${found.dir}-v${version}/${basename(found.tarball).replace(found.pkg.version, () => version)}`;
+    const pending = urlOf("<version>");
+    const mayBePending = name === pkg.name && process.env.PACK_CHECK_RELEASE !== "true";
+    return [mayBePending && readme.includes(pending) ? pending : urlOf(found.pkg.version)];
   });
   for (const url of expectedUrls) {
     if (!readme.includes(url)) fail(pkg.name, `README.md does not contain the install URL ${url}`);

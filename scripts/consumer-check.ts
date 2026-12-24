@@ -168,7 +168,12 @@ async function wire() {
 import { type NextRequest, NextResponse } from "next/server"
 import { auth } from "@/lib/auth"`,
     ],
-    ['  matcher: ["/api/:path*"],', documented("auth", '  matcher: ["/api/:path*", "/dashboard/:path*"],')],
+    [
+      'import { checkRateLimit, getRateLimitRetryAfter } from "@/lib/rate-limiter"',
+      `import { checkRateLimit, getRateLimitRetryAfter } from "@/lib/rate-limiter"
+${documented("auth", 'import { buildContentSecurityPolicy } from "@/lib/security-headers"')}`,
+    ],
+    ['  matcher: ["/api/:path*"],', documented("auth", '  matcher: ["/((?!_next/static|_next/image|favicon.ico).*)"],')],
     [
       "export async function middleware(request: NextRequest) {",
       `${documented(
@@ -176,25 +181,73 @@ import { auth } from "@/lib/auth"`,
         `const authMiddleware = createAuthMiddleware(auth, {
   protectedRoutes: ["/dashboard", "/api"],
   publicRoutes: ["/api/health", "/api/webhooks"],
-})`,
+})
+
+async function pageMiddleware(request: NextRequest) {
+  const nonce = btoa(crypto.randomUUID())
+  const policy = buildContentSecurityPolicy(process.env.NODE_ENV, nonce)
+
+  // Next.js reads the nonce from this request header and puts it on its own scripts.
+  const requestHeaders = new Headers(request.headers)
+  requestHeaders.set("Content-Security-Policy", policy)
+  requestHeaders.set("X-Nonce", nonce)
+
+  const response = await authMiddleware(request, { requestHeaders })
+  response.headers.set("Content-Security-Policy", policy)
+  return response
+}`,
       )}
 
 export async function middleware(request: NextRequest) {
-  ${documented("auth", 'if (!request.nextUrl.pathname.startsWith("/api/")) return authMiddleware(request)')}
+  ${documented("auth", 'if (!request.nextUrl.pathname.startsWith("/api/")) return pageMiddleware(request)')}
 `,
     ],
     ["const response = NextResponse.next()", documented("auth", "const response = await authMiddleware(request)")],
   );
   edit("lib/security-headers.ts", [
-    `  const scriptSrc = env === "development" ? "script-src 'self' 'unsafe-eval'" : "script-src 'self'"`,
+    `function buildContentSecurityPolicy(env: string): string {
+  const scriptSrc = env === "development" ? "script-src 'self' 'unsafe-eval'" : "script-src 'self'"`,
     documented(
-      "auth-ui",
-      `  const scriptSrc =
-    env === "development"
-      ? "script-src 'self' 'unsafe-inline' 'unsafe-eval'"
-      : "script-src 'self' 'unsafe-inline'"`,
+      "auth",
+      `export function buildContentSecurityPolicy(env: string, nonce?: string): string {
+  const scriptSrc = [
+    "script-src 'self'",
+    nonce && \`'nonce-\${nonce}' 'strict-dynamic'\`,
+    env === "development" && "'unsafe-eval'",
+  ]
+    .filter(Boolean)
+    .join(" ")`,
     ),
   ]);
+  edit("next.config.ts", [
+    `  async headers() {
+    return [
+      {
+        source: "/:path*",
+        headers: getSecurityHeaders(),
+      },
+    ]
+  },`,
+    documented(
+      "auth",
+      `  async headers() {
+    const isPolicy = ({ key }: { key: string }) => key === "Content-Security-Policy"
+    return [
+      { source: "/:path*", headers: getSecurityHeaders().filter((header) => !isPolicy(header)) },
+      { source: "/api/:path*", headers: getSecurityHeaders().filter(isPolicy) },
+    ]
+  },`,
+    ),
+  ]);
+  edit(
+    "app/layout.tsx",
+    [
+      'import { Geist, Geist_Mono } from "next/font/google"',
+      `import { Geist, Geist_Mono } from "next/font/google"\n${documented("auth", 'import { connection } from "next/server"')}`,
+    ],
+    ["export default function RootLayout({", documented("auth", "export default async function RootLayout({")],
+    ["}>) {\n  return (", `}>) {\n  ${documented("auth", "await connection()")}\n\n  return (`],
+  );
 
   await $`${bun} run auth-ui init --no-sign-up --no-password-reset`.cwd(app).env(env).quiet();
   documented("auth-ui", "bun run auth-ui init --no-sign-up --no-password-reset");
@@ -290,6 +343,28 @@ async function checkHttp() {
   check(webhook.status === 200 && (await webhook.json()).received.id === 1, "POST /api/webhooks/example answers 200 without a session", webhook.status);
   const signUpPage = await request("/sign-up");
   check(signUpPage.status === 404, "GET /sign-up is a 404", signUpPage.status);
+
+  const nonceOf = (page: Response) =>
+    page.headers.get("content-security-policy")?.match(/script-src 'self' 'nonce-([^']+)' 'strict-dynamic';/)?.[1];
+  const signIn = await request("/sign-in");
+  const nonce = nonceOf(signIn);
+  const scripts = (await signIn.text()).match(/<script\b[^>]*>/g) ?? [];
+  check(
+    nonce && scripts.length > 0 && scripts.every((tag) => tag.includes(`nonce="${nonce}"`)),
+    `script-src has a nonce and no 'unsafe-inline', and all ${scripts.length} script tags of /sign-in have the nonce`,
+    { policy: signIn.headers.get("content-security-policy"), scripts },
+  );
+  // `next start` also finds the nonce in the response's policy. X-Nonce is only on the request.
+  const noncePage = await request("/nonce");
+  const nextNonce = nonceOf(noncePage);
+  const html = await noncePage.text();
+  check(nextNonce && html.includes(`<output>${nextNonce}</output>`), "requestHeaders reach the page", html.match(/<output>.*?<\/output>/g));
+  check(nonce !== nextNonce, "each request gets a new nonce");
+  check(
+    api.headers.get("content-security-policy")?.includes("script-src 'self';"),
+    "/api keeps context-kit's own policy",
+    api.headers.get("content-security-policy"),
+  );
 }
 
 /** Reads computed colors, to check that Tailwind generated the classes the package uses. */
@@ -337,7 +412,7 @@ async function checkBrowser() {
     // arrives inside a 200 response and the browser follows it.
     await page.goto(`${origin}/account`);
     await page.waitForURL(`${origin}/sign-in?callbackUrl=%2Faccount`);
-    check(true, "requireUser() redirects a page the middleware does not cover");
+    check(true, "requireUser() redirects a page outside protectedRoutes");
 
     await page.goto(`${origin}/dashboard?tab=a`);
     check(new URL(page.url()).pathname === "/sign-in", `a protected page redirects to ${page.url().replace(origin, "")}`, page.url());
@@ -398,8 +473,14 @@ async function checkBrowser() {
     await page.goto(`${origin}/dashboard`);
     check(new URL(page.url()).pathname === "/sign-in", "signing out ends the session", page.url());
 
-    // Chrome logs the 401 of the wrong password as a console error.
-    const unexpected = problems.filter((problem) => !/status of 401 .*\/api\/auth\/sign-in\/email$/.test(problem));
+    for (const path of ["/", "/no-such-page"]) {
+      await page.goto(`${origin}${path}`);
+      await page.locator("next-route-announcer").waitFor({ state: "attached" });
+    }
+    check(true, "the home page and the 404 page hydrate");
+
+    // Chrome logs the 401 of the wrong password and the 404 as console errors.
+    const unexpected = problems.filter((problem) => !/status of 401 .*\/api\/auth\/sign-in\/email$|status of 404 .*\/no-such-page$/.test(problem));
     check(unexpected.length === 0, "the whole run has no other console errors", unexpected);
   } catch (error) {
     const page = browser.contexts()[0]?.pages()[0];
