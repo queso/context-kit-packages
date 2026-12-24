@@ -3,12 +3,12 @@ import Stripe from "stripe";
 import { createWebhookHandler } from "../webhooks";
 import { billingCustomer, billingSubscription, billingWebhookEvent } from "../schema/postgres";
 import { createTestDb } from "./helpers/db";
-import { FakeStripe } from "./helpers/fake-stripe";
-import { testConfig } from "./helpers/config";
-import eventFixture from "./fixtures/stripe/event.json";
-import checkoutSessionFixture from "./fixtures/stripe/checkout.session.json";
-import invoiceFixture from "./fixtures/stripe/invoice.json";
-import subscriptionFixture from "./fixtures/stripe/subscription.json";
+import { FakeStripe } from "../testing/fake-stripe";
+import { testConfig } from "../testing/config";
+import eventFixture from "../testing/fixtures/event.json";
+import checkoutSessionFixture from "../testing/fixtures/checkout.session.json";
+import invoiceFixture from "../testing/fixtures/invoice.json";
+import subscriptionFixture from "../testing/fixtures/subscription.json";
 import type { BillingContext } from "../types";
 
 const SECRET = "whsec_test_secret";
@@ -50,7 +50,7 @@ async function signedRequest(payload: unknown, opts: { secret?: string; timestam
 }
 
 function subscriptionObject(id: string, priceLookup: string) {
-  return { ...structuredClone(subscriptionFixture), id, items: { data: [{ price: { lookup_key: priceLookup } }] } };
+  return { ...structuredClone(subscriptionFixture), id, metadata: { context_kit_billing: "test" }, items: { data: [{ price: { lookup_key: priceLookup } }] } };
 }
 
 const retrieves = (id: string) =>
@@ -139,7 +139,7 @@ describe("event processing", () => {
       customer: "cus_9",
       subscription: "sub_9",
       client_reference_id: "900",
-      metadata: { subject_id: "900" },
+      metadata: { subject_id: "900", context_kit_billing: "test" },
       livemode: false,
     };
 
@@ -160,7 +160,7 @@ describe("event processing", () => {
       customer,
       subscription: sub,
       client_reference_id: subject,
-      metadata: { subject_id: subject },
+      metadata: { subject_id: subject, context_kit_billing: "test" },
       livemode: false,
     });
 
@@ -305,7 +305,7 @@ describe("events that are not this app's", () => {
     fake.putSubscription({ id: "sub_9", customer: "cus_attacker", status: "active", priceIds: ["price_pro"] });
     const session = { ...structuredClone(checkoutSessionFixture), mode: "subscription", customer: "cus_attacker", subscription: "sub_9", client_reference_id: "900", metadata: {} };
     const res = await handle(await signedRequest(event("checkout.session.completed", session)));
-    expect(res.status).toBe(500);
+    expect(await res.json()).toEqual({ received: true, outcome: "ignored" });
     expect(await ctx.db.select().from(billingCustomer)).toEqual([]);
     expect(await ctx.db.select().from(billingSubscription)).toEqual([]);
   });

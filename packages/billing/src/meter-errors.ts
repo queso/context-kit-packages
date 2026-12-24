@@ -2,7 +2,7 @@ import { and, eq, gt, inArray } from "drizzle-orm";
 import type Stripe from "stripe";
 import { billingUsageReport } from "./schema/postgres.js";
 import type { BillingDb } from "./types.js";
-import { sourceIdFromIdempotencyKey } from "./usage.js";
+import { identifierFromIdempotencyKey, isOwnIdentifier } from "./usage.js";
 import { redact } from "./redact.js";
 
 /**
@@ -25,15 +25,22 @@ export function isMeterErrorNotification(n: Stripe.V2.Core.EventNotification): n
 }
 
 /**
- * The usage row a sample error is about. Stripe's docs show the meter event's
+ * The meter event a sample error is about, by its identifier. Stripe's docs show the meter event's
  * identifier in `request.identifier`; stripe-node describes that field as the
  * request's idempotency key, and another example in the docs has
- * `request.idempotency_key`. Both of ours carry the source id, so either finds it.
+ * `request.idempotency_key`. Our key contains the identifier, so either gives it.
  */
-function sampleSourceId(request: unknown): string | null {
+function sampleIdentifier(request: unknown): string | null {
   const { identifier, idempotency_key } = (request ?? {}) as { identifier?: unknown; idempotency_key?: unknown };
   const named = [identifier, idempotency_key].find((v): v is string => typeof v === "string" && v !== "");
-  return named === undefined ? null : (sourceIdFromIdempotencyKey(named) ?? named);
+  return named === undefined ? null : (identifierFromIdempotencyKey(named) ?? named);
+}
+
+/** A usage row an error report turned into a failure. */
+export interface FailedUsage {
+  sourceId: string;
+  subjectId: string;
+  reason: string;
 }
 
 /**
@@ -44,47 +51,57 @@ function sampleSourceId(request: unknown): string | null {
  * Clearing the lease means a reporter still waiting for its 200 cannot
  * overwrite the failure with `sent`.
  *
- * Returns a note when some errors match no row. Stripe names only samples of
- * each error, and other systems can send events to the same account.
+ * Every app that shares the Stripe account gets the same reports, so samples of
+ * another app's events are left out. `ours` is false when nothing else is left.
+ * `note` counts the errors that match no row: Stripe names only samples of each.
  */
-export async function applyMeterErrors(db: BillingDb, data: MeterErrorData): Promise<string | null> {
+export async function applyMeterErrors(
+  db: BillingDb,
+  app: string,
+  data: MeterErrorData
+): Promise<{ ours: boolean; note: string | null; failed: FailedUsage[] }> {
+  let ours = data.reason.error_types.length === 0;
   let unmatched = 0;
   const notes: string[] = [];
+  const failed: FailedUsage[] = [];
   for (const type of data.reason.error_types) {
     const messages = new Map<string, string>();
+    let othersSamples = 0;
     for (const sample of type.sample_errors) {
-      const sourceId = sampleSourceId(sample.request);
-      if (sourceId !== null) messages.set(sourceId, sample.error_message);
+      const identifier = sampleIdentifier(sample.request);
+      if (identifier === null) continue;
+      if (isOwnIdentifier(app, identifier)) messages.set(identifier, sample.error_message);
+      else othersSamples++;
     }
+    if (othersSamples > 0 && othersSamples === type.sample_errors.length) continue;
+    ours = true;
     const attempted =
       messages.size === 0
         ? []
         : await db
-            .select({ sourceId: billingUsageReport.sourceId })
+            .select({ identifier: billingUsageReport.identifier, sourceId: billingUsageReport.sourceId, subjectId: billingUsageReport.subjectId })
             .from(billingUsageReport)
-            .where(and(inArray(billingUsageReport.sourceId, [...messages.keys()]), gt(billingUsageReport.attempts, 0)));
-    for (const { sourceId } of attempted) {
-      await db
+            .where(and(inArray(billingUsageReport.identifier, [...messages.keys()]), gt(billingUsageReport.attempts, 0)));
+    for (const { identifier, sourceId, subjectId } of attempted) {
+      const reason = redact(`${type.code}: ${messages.get(identifier)}`);
+      const changed = await db
         .update(billingUsageReport)
-        .set({
-          status: "failed",
-          lastError: redact(`${type.code}: ${messages.get(sourceId)}`),
-          leaseId: null,
-          leaseExpiresAt: null,
-        })
+        .set({ status: "failed", lastError: reason, leaseId: null, leaseExpiresAt: null })
         .where(
           and(
             eq(billingUsageReport.sourceId, sourceId),
             inArray(billingUsageReport.status, ["pending", "sent", "needs_review"])
           )
-        );
+        )
+        .returning({ sourceId: billingUsageReport.sourceId });
+      if (changed.length > 0) failed.push({ sourceId, subjectId, reason });
     }
-    const missing = type.error_count - attempted.length;
+    const missing = type.error_count - othersSamples - attempted.length;
     if (missing > 0) {
       unmatched += missing;
       notes.push(`${type.code}: ${missing}`);
     }
   }
-  if (unmatched === 0) return null;
-  return `${unmatched} of ${data.reason.error_count} meter errors match no usage row (${notes.join(", ")})`;
+  const note = unmatched === 0 ? null : `${unmatched} of ${data.reason.error_count} meter errors match no usage row (${notes.join(", ")})`;
+  return { ours, note, failed };
 }

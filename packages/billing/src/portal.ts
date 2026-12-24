@@ -1,5 +1,7 @@
 import type Stripe from "stripe";
 import { assertSubjectId, getCustomerId } from "./customers.js";
+import { CatalogError, NoCustomerError } from "./errors.js";
+import { isOurs, tag } from "./ownership.js";
 import type { BillingConfig, BillingContext } from "./types.js";
 
 /** Texts and links on the Customer Portal. All optional. */
@@ -10,9 +12,6 @@ export interface PortalSettings {
   /** Where the portal's back link goes when a session does not set `returnUrl`. */
   defaultReturnUrl?: string;
 }
-
-/** Metadata key that marks the package's configuration. Its value is the app's meter event name, so apps sharing an account keep their own. */
-const METADATA_KEY = "context_kit_billing";
 
 /**
  * What a customer can do in the portal: change the card, read invoices, and
@@ -55,7 +54,7 @@ async function findConfiguration(
   params: Stripe.BillingPortal.ConfigurationListParams = {}
 ): Promise<Stripe.BillingPortal.Configuration | undefined> {
   for await (const c of stripe.billingPortal.configurations.list({ ...params, limit: 100 })) {
-    if (c.metadata?.[METADATA_KEY] === config.overage.meterEventName) return c;
+    if (isOurs(config, c.metadata)) return c;
   }
   return undefined;
 }
@@ -78,9 +77,9 @@ export async function bootstrapPortal(
     return { id: existing.id, change: "updated" };
   }
   const created = await stripe.billingPortal.configurations.create(
-    { ...want, metadata: { [METADATA_KEY]: config.overage.meterEventName } },
+    { ...want, metadata: tag(config) },
     // Like the catalog's creates: two runs racing get the same object.
-    { idempotencyKey: `context-kit-billing:portal:${config.overage.meterEventName}` }
+    { idempotencyKey: `context-kit-billing:portal:${config.app}` }
   );
   return { id: created.id, change: "created" };
 }
@@ -97,12 +96,12 @@ export async function createPortalSession(
 ): Promise<{ url: string }> {
   assertSubjectId(input.subjectId);
   const customer = await getCustomerId(ctx.db, input.subjectId);
-  if (!customer) throw new Error(`Subject ${input.subjectId} has no Stripe customer yet`);
+  if (!customer) throw new NoCustomerError(input.subjectId);
   const configuration = input.configuration ?? (await findConfiguration(ctx.stripe, ctx.config, { active: true }))?.id;
   if (!configuration) {
     // The account's default configuration can offer things this package does not
     // support, and live mode may not have one at all.
-    throw new Error("No Customer Portal configuration for this app in Stripe; run bootstrapCatalog first");
+    throw new CatalogError("No Customer Portal configuration for this app in Stripe; run bootstrapCatalog first");
   }
   const session = await ctx.stripe.billingPortal.sessions.create({ customer, return_url: input.returnUrl, configuration });
   return { url: session.url };

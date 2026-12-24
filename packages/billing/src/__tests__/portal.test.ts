@@ -3,8 +3,8 @@ import { bootstrapCatalog, type Catalog } from "../bootstrap";
 import { createPortalSession } from "../portal";
 import { billingCustomer } from "../schema/postgres";
 import { createTestDb } from "./helpers/db";
-import { FakeStripe } from "./helpers/fake-stripe";
-import { testConfig } from "./helpers/config";
+import { FakeStripe } from "../testing/fake-stripe";
+import { testConfig } from "../testing/config";
 import type { BillingContext } from "../types";
 
 const catalog: Catalog = {
@@ -37,7 +37,7 @@ describe("bootstrapCatalog: Customer Portal configuration", () => {
           subscription_pause: { enabled: "false" },
           customer_update: { enabled: "false" },
         },
-        metadata: { context_kit_billing: "test_credits" },
+        metadata: { context_kit_billing: "test" },
       },
     ]);
     const [id] = fake.portalConfigurations.keys();
@@ -89,7 +89,7 @@ describe("bootstrapCatalog: Customer Portal configuration", () => {
 
   test("another app's configuration, and the account's default one, are not touched", async () => {
     fake.putPortalConfiguration("bpc_default", {}, { is_default: true });
-    fake.putPortalConfiguration("bpc_other", { context_kit_billing: "other_app_credits" });
+    fake.putPortalConfiguration("bpc_other", { context_kit_billing: "other" });
     const { portalConfigurationId } = await bootstrapCatalog(fake.client(), testConfig, catalog);
     expect(["bpc_default", "bpc_other"]).not.toContain(portalConfigurationId);
     expect(updates()).toHaveLength(0);
@@ -134,7 +134,7 @@ describe("createPortalSession", () => {
 
   test("without a bootstrapped configuration it fails instead of opening the account's default portal", async () => {
     fake.putPortalConfiguration("bpc_default", {}, { is_default: true });
-    fake.putPortalConfiguration("bpc_off", { context_kit_billing: "test_credits" }, { active: false });
+    fake.putPortalConfiguration("bpc_off", { context_kit_billing: "test" }, { active: false });
     await expect(createPortalSession(ctx, { subjectId: "100", returnUrl: "https://app.test/b" })).rejects.toThrow(/run bootstrapCatalog/);
     expect(session()).toBeUndefined();
   });

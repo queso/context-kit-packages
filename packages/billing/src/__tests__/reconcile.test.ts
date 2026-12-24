@@ -3,8 +3,8 @@ import { eq } from "drizzle-orm";
 import { reconcile, ReconcileError } from "../reconcile";
 import { billingCustomer, billingSubscription } from "../schema/postgres";
 import { createTestDb } from "./helpers/db";
-import { FakeStripe } from "./helpers/fake-stripe";
-import { testConfig } from "./helpers/config";
+import { FakeStripe } from "../testing/fake-stripe";
+import { testConfig } from "../testing/config";
 import type { BillingContext } from "../types";
 
 let fake: FakeStripe;

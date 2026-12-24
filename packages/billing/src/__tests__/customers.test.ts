@@ -3,8 +3,8 @@ import { eq } from "drizzle-orm";
 import { assertSubjectId, ensureCustomer, getCustomerId } from "../customers";
 import { billingCustomer } from "../schema/postgres";
 import { createTestDb } from "./helpers/db";
-import { FakeStripe } from "./helpers/fake-stripe";
-import { testConfig } from "./helpers/config";
+import { FakeStripe } from "../testing/fake-stripe";
+import { testConfig } from "../testing/config";
 import type { BillingContext } from "../types";
 
 let fake: FakeStripe;
@@ -28,9 +28,9 @@ describe("ensureCustomer", () => {
 
     expect(id).toMatch(/^cus_/);
     const [req] = customerCreates();
-    expect(req?.params.metadata).toEqual({ subject_id: "12345" });
+    expect(req?.params.metadata).toEqual({ subject_id: "12345", context_kit_billing: "test" });
     expect(req?.params.name).toBeUndefined();
-    expect(req?.idempotencyKey).toBe("context-kit-billing:customer:12345");
+    expect(req?.idempotencyKey).toBe("ckb:customer:test:12345");
 
     const rows = await ctx.db.select().from(billingCustomer);
     expect(rows).toHaveLength(1);
@@ -40,7 +40,7 @@ describe("ensureCustomer", () => {
   test("creates with stable parameters only and applies name and email in an update", async () => {
     const id = await ensureCustomer(ctx, "12", { name: "octo-org", email: "a@example.com" });
     const [create] = customerCreates();
-    expect(create?.params).toEqual({ metadata: { subject_id: "12" } });
+    expect(create?.params).toEqual({ metadata: { subject_id: "12", context_kit_billing: "test" } });
     const update = fake.requests.find((r) => r.method === "POST" && r.path === `/v1/customers/${id}`);
     expect(update?.params).toEqual({ name: "octo-org", email: "a@example.com" });
     expect(fake.customers.get(id)).toMatchObject({ name: "octo-org", email: "a@example.com" });
@@ -79,8 +79,8 @@ describe("ensureCustomer", () => {
     const id = await ensureCustomer(ctx, "17");
     const creates = customerCreates();
     expect(creates).toHaveLength(2);
-    expect(creates[0]?.idempotencyKey).toBe("context-kit-billing:customer:17");
-    expect(creates[1]?.idempotencyKey).toMatch(/^context-kit-billing:customer:17:retry:\d+$/);
+    expect(creates[0]?.idempotencyKey).toBe("ckb:customer:test:17");
+    expect(creates[1]?.idempotencyKey).toMatch(/^ckb:customer-retry:[0-9a-f-]{36}$/);
     expect(await getCustomerId(ctx.db, "17")).toBe(id);
     expect(fake.customers.size).toBe(1);
   });
@@ -90,8 +90,8 @@ describe("ensureCustomer", () => {
     const id = await ensureCustomer(ctx, "17c");
     const creates = customerCreates();
     expect(creates).toHaveLength(2);
-    expect(creates[0]?.idempotencyKey).toBe("context-kit-billing:customer:17c");
-    expect(creates[1]?.idempotencyKey).toMatch(/^context-kit-billing:customer:17c:retry:\d+$/);
+    expect(creates[0]?.idempotencyKey).toBe("ckb:customer:test:17c");
+    expect(creates[1]?.idempotencyKey).toMatch(/^ckb:customer-retry:[0-9a-f-]{36}$/);
     expect(fake.customers.size).toBe(1);
     expect(await getCustomerId(ctx.db, "17c")).toBe(id);
   });
@@ -107,7 +107,7 @@ describe("ensureCustomer", () => {
     const id = await ensureCustomer(ctx, "17d");
     const creates = customerCreates();
     expect(creates).toHaveLength(2);
-    expect(creates[1]?.idempotencyKey).toBe("context-kit-billing:customer:17d");
+    expect(creates[1]?.idempotencyKey).toBe("ckb:customer:test:17d");
     expect(await getCustomerId(ctx.db, "17d")).toBe(id);
   });
 
@@ -121,16 +121,9 @@ describe("ensureCustomer", () => {
 
   test("two concurrent calls after a cached 500 end with one customer and one mapping", async () => {
     fake.failAndCache((r) => r.method === "POST" && r.path === "/v1/customers", 500);
-    // Distinct retry keys per call, so only the lock can prevent two creates.
-    const realNow = Date.now;
-    let tick = realNow();
-    Date.now = () => ++tick;
-    try {
-      const [a, b] = await Promise.all([ensureCustomer(ctx, "17f"), ensureCustomer(ctx, "17f")]);
-      expect(a).toBe(b);
-    } finally {
-      Date.now = realNow;
-    }
+    // The retry key is random, so only the lock can prevent two creates.
+    const [a, b] = await Promise.all([ensureCustomer(ctx, "17f"), ensureCustomer(ctx, "17f")]);
+    expect(a).toBe(b);
     expect(fake.customers.size).toBe(1);
     expect(await ctx.db.select().from(billingCustomer)).toHaveLength(1);
     // The second caller waits for the first and finds its mapping: the cached
@@ -208,7 +201,7 @@ describe("ensureCustomer", () => {
     fake.failNext((r) => r.method === "POST" && r.path === "/v1/customers", 500);
     await ensureCustomer(ctx, "o'brien");
     const search = fake.requests.find((r) => r.path === "/v1/customers/search");
-    expect(search?.params.query).toBe("metadata['subject_id']:'o\\'brien'");
+    expect(search?.params.query).toBe("metadata['subject_id']:'o\\'brien' AND metadata['context_kit_billing']:'test'");
   });
 
   test("returns the stored customer without calling Stripe again", async () => {
@@ -226,6 +219,11 @@ describe("ensureCustomer", () => {
     expect(new Set(fake.customers.keys()).size).toBe(1);
     const rows = await ctx.db.select().from(billingCustomer).where(eq(billingCustomer.subjectId, "777"));
     expect(rows).toHaveLength(1);
+  });
+
+  test("its idempotency key fits Stripe's 255 characters with the longest app name and subject id", async () => {
+    await ensureCustomer({ ...ctx, config: { ...testConfig, app: "a".repeat(32) } }, "s".repeat(200));
+    expect(customerCreates()[0]!.idempotencyKey!.length).toBeLessThanOrEqual(255);
   });
 
   test("stores nothing when Stripe fails, so the next call retries", async () => {

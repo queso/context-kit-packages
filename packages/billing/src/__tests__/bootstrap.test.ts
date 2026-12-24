@@ -1,7 +1,7 @@
 import { describe, test, expect, beforeEach } from "bun:test";
 import { bootstrapCatalog, type Catalog } from "../bootstrap";
-import { FakeStripe } from "./helpers/fake-stripe";
-import { testConfig } from "./helpers/config";
+import { FakeStripe } from "../testing/fake-stripe";
+import { testConfig } from "../testing/config";
 import type { BillingConfig } from "../types";
 
 const catalog: Catalog = {
@@ -41,7 +41,7 @@ describe("bootstrapCatalog", () => {
       currency: "usd",
       unit_amount: "2900",
       recurring: { interval: "month", usage_type: "licensed" },
-      metadata: { plan_key: "pro" },
+      metadata: { plan_key: "pro", context_kit_billing: "test" },
     });
     // tax_behavior stays unset so Stripe Tax can be turned on later without new prices.
     expect(pro?.params).not.toHaveProperty("tax_behavior");
@@ -162,7 +162,7 @@ describe("bootstrapCatalog", () => {
     expect(second.prices).toEqual(first.prices);
     expect(fake.requests.filter((r) => r.method === "POST").length).toBe(before);
 
-    const lists = fake.requests.filter((r) => r.method === "GET" && r.path === "/v1/prices");
+    const lists = fake.requests.filter((r) => r.method === "GET" && r.path === "/v1/prices" && r.params.lookup_keys);
     expect(lists.length).toBeGreaterThan(2);
     for (const l of lists) expect((l.params.lookup_keys as string[]).length).toBeLessThanOrEqual(10);
   });

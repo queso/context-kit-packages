@@ -1,4 +1,4 @@
-import type { BillingConfig } from "../../types";
+import type { BillingConfig } from "../types.js";
 
 const paidPlans = {
   pro: { includedUnits: 250, priceLookupKey: "test_pro_monthly" },
@@ -8,6 +8,7 @@ const paidPlans = {
 
 /** An app with a free tier: a subject without a paying subscription is on "free". */
 export const testConfig: BillingConfig = {
+  app: "test",
   plans: { free: { includedUnits: 50 }, ...paidPlans },
   fallbackPlan: "free",
   overage: { priceLookupKey: "test_credit_overage", meterEventName: "test_credits" },

@@ -4,8 +4,8 @@ import { PgDialect } from "drizzle-orm/pg-core";
 import { computeOverage, enqueueUsage, getOverage, reportPendingUsage, UsageReportingBlockedError } from "../usage";
 import { billingCustomer, billingSubscription, billingUsageReport } from "../schema/postgres";
 import { createTestDb } from "./helpers/db";
-import { FakeStripe } from "./helpers/fake-stripe";
-import { testConfig } from "./helpers/config";
+import { FakeStripe } from "../testing/fake-stripe";
+import { testConfig } from "../testing/config";
 import type { BillingContext } from "../types";
 
 describe("getOverage", () => {
@@ -163,11 +163,41 @@ describe("usage outbox", () => {
 
     test.each([
       { sourceId: "", value: 1 },
-      { sourceId: "x".repeat(101), value: 1 },
+      { sourceId: "x".repeat(501), value: 1 },
       { sourceId: "ok", value: 1.5 },
       { sourceId: "ok", value: -1 },
     ])("rejects %p", async ({ sourceId, value }) => {
       await expect(enqueueUsage(ctx, { sourceId, subjectId: "100", value, occurredAt: NOW })).rejects.toThrow();
+    });
+  });
+
+  describe("a source id too long for Stripe's 100 characters", () => {
+    const long = (end: string) => "run-".repeat(48) + end;
+    const report = (sourceId: string) => enqueueUsage(ctx, { sourceId, subjectId: "100", value: 3, occurredAt: NOW });
+
+    test("is kept in full, and sent as the app and a hash", async () => {
+      await report(long("a"));
+      expect((await reportPendingUsage(ctx)).sent).toBe(1);
+      const hash = new Bun.CryptoHasher("sha256").update(long("a")).digest("hex");
+      expect(meterCalls().map((c) => c.params.identifier)).toEqual([`test.${hash}`]);
+      expect(await rowFor(long("a"))).toMatchObject({ status: "sent", identifier: `test.${hash}` });
+      expect(await report(long("a"))).toBe("duplicate");
+    });
+
+    test("two that differ only at the end stay apart", async () => {
+      await report(long("a"));
+      await report(long("b"));
+      expect((await reportPendingUsage(ctx)).sent).toBe(2);
+      expect(new Set(meterCalls().map((c) => c.params.identifier)).size).toBe(2);
+    });
+
+    test("fits with the longest app name, and an id of exactly 100 with the app is not hashed", async () => {
+      const app = "a".repeat(32);
+      const config = { ...testConfig, app };
+      await enqueueUsage({ ...ctx, config }, { sourceId: "x".repeat(500), subjectId: "100", value: 1, occurredAt: NOW });
+      await enqueueUsage({ ...ctx, config }, { sourceId: "y".repeat(67), subjectId: "100", value: 1, occurredAt: NOW });
+      expect((await rowFor("x".repeat(500)))!.identifier.length).toBeLessThanOrEqual(100);
+      expect((await rowFor("y".repeat(67)))!.identifier).toBe(`${app}:${"y".repeat(67)}`);
     });
   });
 
@@ -182,11 +212,11 @@ describe("usage outbox", () => {
       const [call] = meterCalls();
       expect(call?.params).toEqual({
         event_name: "test_credits",
-        identifier: "run_1",
+        identifier: "test:run_1",
         timestamp: String(occurredAt.getTime() / 1000),
         payload: { stripe_customer_id: "cus_100", value: "3" },
       });
-      expect(call?.idempotencyKey).toStartWith("context-kit-billing:meter:run_1:");
+      expect(call?.idempotencyKey).toStartWith("context-kit-billing/meter/test:run_1:");
       expect(await rowFor("run_1")).toMatchObject({ status: "sent", attempts: 1, sentAt: NOW, firstAttemptAt: NOW });
     });
 
@@ -224,7 +254,7 @@ describe("usage outbox", () => {
       await reportPendingUsage(ctx);
 
       expect(meterCalls()).toHaveLength(2);
-      expect(new Set(meterCalls().map((c) => c.params.identifier))).toEqual(new Set(["run_1"]));
+      expect(new Set(meterCalls().map((c) => c.params.identifier))).toEqual(new Set(["test:run_1"]));
       expect(fake.meterEvents).toHaveLength(1);
       expect((await rowFor("run_1"))?.status).toBe("sent");
     });
@@ -232,7 +262,7 @@ describe("usage outbox", () => {
     test("a row-level validation error marks only that row failed", async () => {
       await enqueueUsage(ctx, { sourceId: "run_1", subjectId: "100", value: 3, occurredAt: NOW });
       await enqueueUsage(ctx, { sourceId: "run_2", subjectId: "100", value: 4, occurredAt: NOW });
-      fake.failNext((r) => r.path === "/v1/billing/meter_events" && r.params.identifier === "run_1", 400, 1, {
+      fake.failNext((r) => r.path === "/v1/billing/meter_events" && r.params.identifier === "test:run_1", 400, 1, {
         error: { type: "invalid_request_error", code: "timestamp_too_far_in_past", message: "The timestamp is too far in the past." },
       });
 
@@ -241,7 +271,7 @@ describe("usage outbox", () => {
       expect(summary).toMatchObject({ failed: 1, sent: 1 });
       expect(await rowFor("run_1")).toMatchObject({ status: "failed", lastError: "[req_fake] The timestamp is too far in the past." });
       await reportPendingUsage(ctx);
-      expect(meterCalls().filter((c) => c.params.identifier === "run_1")).toHaveLength(1);
+      expect(meterCalls().filter((c) => c.params.identifier === "test:run_1")).toHaveLength(1);
     });
 
     test("a subject with no Stripe customer waits for the mapping, and goes to needs_review if none appears", async () => {
@@ -319,7 +349,7 @@ describe("usage outbox", () => {
       expect((await reportPendingUsage(ctx)).late).toBe(1);
     });
 
-    test("each attempt has its own idempotency key; the identifier stays the source id", async () => {
+    test("each attempt has its own idempotency key; the identifier stays the same", async () => {
       // Stripe replays a key's saved result, including a 500, so reusing one key
       // would turn a single 500 into a permanent failure.
       await enqueueUsage(ctx, { sourceId: "run_1", subjectId: "100", value: 3, occurredAt: NOW });
@@ -327,7 +357,7 @@ describe("usage outbox", () => {
       await reportPendingUsage(ctx);
       await reportPendingUsage(ctx);
       expect(new Set(meterCalls().map((c) => c.idempotencyKey)).size).toBe(2);
-      expect(meterCalls().map((c) => c.params.identifier)).toEqual(["run_1", "run_1"]);
+      expect(meterCalls().map((c) => c.params.identifier)).toEqual(["test:run_1", "test:run_1"]);
     });
 
     test("a refusal Stripe saved under its key is not replayed once the cause is fixed", async () => {
@@ -472,7 +502,7 @@ describe("usage outbox", () => {
         await ctx.db.insert(billingSubscription).values({ ...sub!, stripeSubscriptionId: "sub_200", subjectId: "200", stripeCustomerId: "cus_200" });
         await enqueueUsage(ctx, { sourceId: "run_bad", subjectId: "100", value: 3, occurredAt: NOW });
         await enqueueUsage(ctx, { sourceId: "run_good", subjectId: "200", value: 4, occurredAt: NOW });
-        fake.failNext((r) => r.params.identifier === "run_bad", 400, 2, {
+        fake.failNext((r) => r.params.identifier === "test:run_bad", 400, 2, {
           error: { type: "invalid_request_error", code: "brand_new_code", message: "Something new." },
         });
 
@@ -493,8 +523,8 @@ describe("usage outbox", () => {
       test("the error reports the cause that stopped the run, not an earlier error of one row", async () => {
         await enqueueUsage(ctx, { sourceId: "run_1", subjectId: "100", value: 3, occurredAt: NOW });
         await enqueueUsage(ctx, { sourceId: "run_2", subjectId: "100", value: 3, occurredAt: NOW });
-        fake.failNext((r) => r.params.identifier === "run_1", 400, 1, { error: { type: "invalid_request_error", message: "Something new." } });
-        fake.failNext((r) => r.params.identifier === "run_2", 401, 1, { error: { type: "invalid_request_error", message: "Expired key." } });
+        fake.failNext((r) => r.params.identifier === "test:run_1", 400, 1, { error: { type: "invalid_request_error", message: "Something new." } });
+        fake.failNext((r) => r.params.identifier === "test:run_2", 401, 1, { error: { type: "invalid_request_error", message: "Expired key." } });
         expect(await reportPendingUsage(ctx).catch((e) => e)).toMatchObject({ reason: "authentication", statusCode: 401 });
       });
 
@@ -556,8 +586,8 @@ describe("usage outbox", () => {
       });
 
       test.each([
-        ["with", "An event already exists with identifier run.2026.."],
-        ["without", "An event already exists with identifier run.2026."],
+        ["with", "An event already exists with identifier test:run.2026.."],
+        ["without", "An event already exists with identifier test:run.2026."],
       ])("an identifier that itself ends with a period is matched %s Stripe's trailing period", async (_label, message) => {
         await enqueueUsage(ctx, { sourceId: "run.2026.", subjectId: "100", value: 3, occurredAt: NOW });
         fake.failNext((r) => r.path === "/v1/billing/meter_events", 400, 1, {
@@ -571,7 +601,7 @@ describe("usage outbox", () => {
       test("a refusal for the identifier minus its final period is not taken as ours", async () => {
         await enqueueUsage(ctx, { sourceId: "run.2026.", subjectId: "100", value: 3, occurredAt: NOW });
         fake.failNext((r) => r.path === "/v1/billing/meter_events", 400, 1, {
-          error: { type: "invalid_request_error", message: "An event already exists with identifier run.2025." },
+          error: { type: "invalid_request_error", message: "An event already exists with identifier test:run.2025." },
         });
         const err = await reportPendingUsage(ctx).catch((e) => e);
         expect(err).toBeInstanceOf(UsageReportingBlockedError);
@@ -580,7 +610,7 @@ describe("usage outbox", () => {
       test("identifiers that differ only by case are different events", async () => {
         await enqueueUsage(ctx, { sourceId: "run_abc", subjectId: "100", value: 3, occurredAt: NOW });
         fake.failNext((r) => r.path === "/v1/billing/meter_events", 400, 1, {
-          error: { type: "invalid_request_error", message: "An event already exists with identifier run_ABC." },
+          error: { type: "invalid_request_error", message: "An event already exists with identifier test:run_ABC." },
         });
         await expect(reportPendingUsage(ctx)).rejects.toBeInstanceOf(UsageReportingBlockedError);
         expect((await rowFor("run_abc"))?.status).toBe("pending");
@@ -589,7 +619,7 @@ describe("usage outbox", () => {
       test("a refusal naming a different identifier is not taken as ours", async () => {
         await enqueueUsage(ctx, { sourceId: "run_1", subjectId: "100", value: 3, occurredAt: NOW });
         fake.failNext((r) => r.path === "/v1/billing/meter_events", 400, 1, {
-          error: { type: "invalid_request_error", message: "An event already exists with identifier run_999." },
+          error: { type: "invalid_request_error", message: "An event already exists with identifier test:run_999." },
         });
         const err = await reportPendingUsage(ctx).catch((e) => e);
         expect(err).toBeInstanceOf(UsageReportingBlockedError);
@@ -625,7 +655,7 @@ describe("usage outbox", () => {
         expect(err.summary).toMatchObject({ sent: 1, blocked: 1 });
         expect(await rowFor("run_yearly")).toMatchObject({ status: "pending", lastError: expect.stringContaining("unsupported_period") });
         expect((await rowFor("run_monthly"))?.status).toBe("sent");
-        expect(meterCalls().map((c) => c.params.identifier)).toEqual(["run_monthly"]);
+        expect(meterCalls().map((c) => c.params.identifier)).toEqual(["test:run_monthly"]);
       });
 
       test("rows blocked by an unsupported period count an attempt, so they do not starve newer rows", async () => {
@@ -655,7 +685,7 @@ describe("usage outbox", () => {
         expect(await rowFor("run_y1")).toMatchObject({ attempts: 1, firstAttemptAt: null, status: "pending" });
 
         const second = await reportPendingUsage(ctx, { limit: 2 }).catch((e) => e);
-        expect(meterCalls().map((c) => c.params.identifier)).toEqual(["run_fresh"]);
+        expect(meterCalls().map((c) => c.params.identifier)).toEqual(["test:run_fresh"]);
         expect((await rowFor("run_fresh"))?.status).toBe("sent");
         expect(second).toBeInstanceOf(UsageReportingBlockedError);
       });

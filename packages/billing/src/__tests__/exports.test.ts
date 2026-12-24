@@ -1,8 +1,9 @@
 import { describe, test, expect, beforeEach } from "bun:test";
 import * as pkg from "../index";
 import { createTestDb } from "./helpers/db";
-import { FakeStripe } from "./helpers/fake-stripe";
-import { testConfig } from "./helpers/config";
+import { FakeStripe } from "../testing/fake-stripe";
+import { testConfig } from "../testing/config";
+import { syncSubscription } from "../subscriptions";
 
 describe("package entry point", () => {
   test("exports the public API", () => {
@@ -83,4 +84,46 @@ describe("createBilling", () => {
     const billing = pkg.createBilling({ db, stripe: fake.client(), config: testConfig, webhookSecret });
     await expect(billing.webhookHandler(new Request("https://app.test/x", { method: "POST", body: "{}" }))).rejects.toThrow(/webhookSecret/);
   });
+
+  test("reads the entitlement and the status inside the app's transaction, without a second connection", async () => {
+    const { db } = await createTestDb();
+    const billing = pkg.createBilling({ db, stripe: fake.client(), config: testConfig });
+    const prices = fake.addCatalog(testConfig);
+    await db.transaction(async (tx) => {
+      const [plan] = [prices.pro!];
+      fake.putSubscription({ id: "sub_1", customer: "cus_1", status: "active", priceIds: [plan], metadata: { subject_id: "1" } });
+      await syncSubscription({ ...billing.ctx, db: tx }, "sub_1");
+      // PGlite has one connection, so a read outside the transaction would wait for ever.
+      expect((await billing.getEntitlement("1", tx)).plan).toBe("pro");
+      expect((await billing.getBillingStatus("1", tx)).plan).toBe("pro");
+    });
+  });
+});
+
+describe("plan keys in types", () => {
+  const plans = { free: { includedUnits: 1 }, pro: { includedUnits: 2, priceLookupKey: "p" } };
+  const overage = { priceLookupKey: "o", meterEventName: "m" };
+
+  test("results name the config's own plans", async () => {
+    const { db } = await createTestDb();
+    const billing = pkg.createBilling({ db, stripe: fake().client(), config: { app: "test", plans, fallbackPlan: "free", overage, gracePeriodDays: 7 } });
+    const { plan } = await billing.getEntitlement("1");
+    const known: "free" | "pro" | null = plan;
+    expect(known).toBe("free");
+    const status: "free" | "pro" | null = (await billing.getBillingStatus("1")).plan;
+    expect(status).toBe("free");
+    // @ts-expect-error "team" is not a plan of this config
+    expect(plan === "team").toBe(false);
+    // An app that keeps the general type can still hold it.
+    const general: pkg.Billing = billing;
+    expect(general.config.app).toBe("test");
+  });
+
+  test("a fallback plan that is not in the config is a type error, and refused", async () => {
+    const { db } = await createTestDb();
+    const stripe = fake().client();
+    // @ts-expect-error "typo" is not a plan of this config
+    expect(() => pkg.createBilling({ db, stripe, config: { app: "test", plans, fallbackPlan: "typo", overage, gracePeriodDays: 7 } })).toThrow(/fallbackPlan/);
+  });
+  const fake = () => new FakeStripe();
 });

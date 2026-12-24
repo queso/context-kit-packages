@@ -4,8 +4,8 @@ import { createWebhookHandler } from "../webhooks";
 import { enqueueUsage, reportPendingUsage } from "../usage";
 import { billingCustomer, billingSubscription, billingUsageReport, billingWebhookEvent } from "../schema/postgres";
 import { createTestDb } from "./helpers/db";
-import { FakeStripe } from "./helpers/fake-stripe";
-import { testConfig } from "./helpers/config";
+import { FakeStripe } from "../testing/fake-stripe";
+import { testConfig } from "../testing/config";
 import type { BillingContext } from "../types";
 
 const SECRET = "whsec_snapshot";
@@ -102,7 +102,7 @@ describe("meter error events", () => {
   test("error_report_triggered marks the named rows failed with the reason, and no others", async () => {
     await sendRuns("run_1", "run_2");
     const event = meterErrorEvent("v1.billing.meter.error_report_triggered", "evt_1", [
-      { code: "meter_event_customer_not_found", samples: [{ message: "No such customer.", request: { identifier: "run_1" } }] },
+      { code: "meter_event_customer_not_found", samples: [{ message: "No such customer.", request: { identifier: "test:run_1" } }] },
     ]);
 
     const res = await post(event);
@@ -120,7 +120,7 @@ describe("meter error events", () => {
     await sendRuns("run_1");
     const res = await post(
       meterErrorEvent("v1.billing.meter.no_meter_found", "evt_2", [
-        { code: "no_meter", samples: [{ message: "No meter was found matching event_name x.", request: { identifier: "run_1" } }] },
+        { code: "no_meter", samples: [{ message: "No meter was found matching event_name x.", request: { identifier: "test:run_1" } }] },
       ])
     );
     expect(res.status).toBe(200);
@@ -148,7 +148,7 @@ describe("meter error events", () => {
   test("a row whose send is still in flight ends as failed, not sent", async () => {
     await enqueueUsage(ctx, { sourceId: "run_1", subjectId: "1", value: 3, occurredAt: NOW });
     const event = meterErrorEvent("v1.billing.meter.error_report_triggered", "evt_1", [
-      { code: "archived_meter", samples: [{ message: "Archived.", request: { identifier: "run_1" } }] },
+      { code: "archived_meter", samples: [{ message: "Archived.", request: { identifier: "test:run_1" } }] },
     ]);
     // The error event is handled after Stripe took the meter event and before the
     // reporter sees Stripe's 200.
@@ -168,7 +168,7 @@ describe("meter error events", () => {
       meterErrorEvent("v1.billing.meter.error_report_triggered", "evt_1", [
         {
           code: "meter_event_invalid_value",
-          samples: ["never_sent", "zero"].map((identifier) => ({ message: "Bad value.", request: { identifier } })),
+          samples: ["never_sent", "zero"].map((id) => ({ message: "Bad value.", request: { identifier: `test:${id}` } })),
         },
       ])
     );
@@ -176,17 +176,45 @@ describe("meter error events", () => {
     expect((await row("zero")).status).toBe("skipped");
   });
 
-  test("a source id that looks like one of the package's idempotency keys is refused, since a report about it would name another row", async () => {
-    const lookalike = "context-kit-billing:meter:run_1";
-    await expect(enqueueUsage(ctx, { sourceId: lookalike, subjectId: "1", value: 3, occurredAt: NOW })).rejects.toThrow(/sourceId/);
-    expect(await ctx.db.select().from(billingUsageReport)).toHaveLength(0);
+  test("a source id that looks like one of the package's idempotency keys is still found by its own name", async () => {
+    await sendRuns("run_1", "context-kit-billing/meter/test:run_1");
+    await post(
+      meterErrorEvent("v1.billing.meter.error_report_triggered", "evt_1", [
+        { code: "archived_meter", samples: [{ message: "x", request: { identifier: "test:context-kit-billing/meter/test:run_1" } }] },
+      ])
+    );
+    expect((await row("run_1")).status).toBe("sent");
+    expect((await row("context-kit-billing/meter/test:run_1")).status).toBe("failed");
+  });
+
+  test("a report finds a row whose source id was too long and was sent as a hash", async () => {
+    const sourceId = "run-".repeat(50);
+    await sendRuns(sourceId);
+    await post(
+      meterErrorEvent("v1.billing.meter.error_report_triggered", "evt_1", [
+        { code: "archived_meter", samples: [{ message: "x", request: { identifier: (await row(sourceId)).identifier } }] },
+      ])
+    );
+    expect((await row(sourceId)).status).toBe("failed");
+  });
+
+  test("a report about another app's events only is ignored, without a note", async () => {
+    await sendRuns("run_1");
+    const res = await post(
+      meterErrorEvent("v1.billing.meter.error_report_triggered", "evt_1", [
+        { code: "archived_meter", count: 40, samples: [{ message: "x", request: { identifier: "other:run_1" } }] },
+      ])
+    );
+    expect(await res.json()).toEqual({ received: true, outcome: "ignored" });
+    expect((await row("run_1")).status).toBe("sent");
+    expect(await eventRow("evt_1")).toMatchObject({ processedAt: NOW, outcome: "ignored", lastError: null });
   });
 
   test("errors that match no row are counted on the stored event, since Stripe lists only samples", async () => {
     await sendRuns("run_1");
     const res = await post(
       meterErrorEvent("v1.billing.meter.error_report_triggered", "evt_1", [
-        { code: "timestamp_too_far_in_past", count: 5, samples: [{ message: "Too old.", request: { identifier: "run_1" } }] },
+        { code: "timestamp_too_far_in_past", count: 5, samples: [{ message: "Too old.", request: { identifier: "test:run_1" } }] },
         { code: "no_meter", samples: [{ message: "?", request: { identifier: "from_another_app" } }] },
       ])
     );
@@ -194,14 +222,14 @@ describe("meter error events", () => {
     expect((await row("run_1")).status).toBe("failed");
     expect(await eventRow("evt_1")).toMatchObject({
       processedAt: NOW,
-      lastError: "5 of 6 meter errors match no usage row (timestamp_too_far_in_past: 4, no_meter: 1)",
+      lastError: "4 of 6 meter errors match no usage row (timestamp_too_far_in_past: 4)",
     });
   });
 
   test("a repeated delivery is a duplicate", async () => {
     await sendRuns("run_1");
     const event = meterErrorEvent("v1.billing.meter.error_report_triggered", "evt_1", [
-      { code: "archived_meter", samples: [{ message: "Archived.", request: { identifier: "run_1" } }] },
+      { code: "archived_meter", samples: [{ message: "Archived.", request: { identifier: "test:run_1" } }] },
     ]);
     await post(event);
     fake.requests.length = 0;
@@ -212,7 +240,7 @@ describe("meter error events", () => {
   test("when Stripe cannot be read the event stays unprocessed and Stripe retries it", async () => {
     await sendRuns("run_1");
     const event = meterErrorEvent("v1.billing.meter.error_report_triggered", "evt_1", [
-      { code: "archived_meter", samples: [{ message: "Archived.", request: { identifier: "run_1" } }] },
+      { code: "archived_meter", samples: [{ message: "Archived.", request: { identifier: "test:run_1" } }] },
     ]);
     fake.failNext((r) => r.path.startsWith("/v2/"));
     expect((await post(event)).status).toBe(500);

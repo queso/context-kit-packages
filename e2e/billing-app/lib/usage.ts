@@ -35,17 +35,16 @@ export async function recordUsage(
 ) {
   const billing = getBilling()
   const subjectId = String(run.accountId)
-  // Before the transaction, so it does not need a second connection while holding one.
-  const current = await billing.getEntitlement(subjectId)
-  // The current allowance applies. The one that let the run in applies when the plan has ended since, or when the run belongs to an earlier month.
-  const thisMonth = month(run.receivedAt) === month(new Date())
-  const { paid, allowance } = current.paid && thisMonth ? current : admitted
-
   await db.transaction(async (tx) => {
     // One run at a time per account, so two concurrent runs cannot read the same total.
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`usage:${subjectId}`}))`)
     const inserted = await tx.insert(usageRecords).values(run).onConflictDoNothing().returning()
     if (inserted.length === 0) return // this run is already recorded
+
+    // The current allowance applies. The one that let the run in applies when the plan has ended since, or when the run belongs to an earlier month.
+    const current = await billing.getEntitlement(subjectId, tx)
+    const thisMonth = month(run.receivedAt) === month(new Date())
+    const { paid, allowance } = current.paid && thisMonth ? current : admitted
 
     const usedBefore = await creditsUsed(run.accountId, run.receivedAt, run.runId, tx)
     const overage = paid ? computeOverage({ allowance, usedBefore, units: run.credits }) : 0

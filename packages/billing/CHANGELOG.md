@@ -23,5 +23,13 @@ First release.
 - Hosted Checkout (anchored to the 1st of the month, UTC), success-page fulfilment (`completeCheckout`) and Customer Portal sessions. Checkout is refused with `AlreadySubscribedError` or, while the customer has an unpaid invoice, `UnpaidInvoiceError`
 - `previewPlanChange` and `changePlan`: prorated upgrades and downgrades that apply at once and touch only the licensed item, with `PlanChangeError` for a change that is refused. Both take the month's `unitsUsed`, and a downgrade below what was used is refused
 - `bootstrapCatalog` to create the meter, products, prices and a Customer Portal configuration, all found again on a re-run. The portal offers payment method updates, invoices and cancellation at period end; `createPortalSession` uses it and throws when it is missing. A price in Stripe that is not monthly, or whose amount differs from the catalog, is an error
+- `config.app`, required: the app's name, written to the metadata of everything the package creates. Several apps can share one Stripe account. Events about another app's objects are answered with 200 and stored with the outcome `ignored`, and `reconcile`, Checkout, plan changes and `bootstrapCatalog` leave its objects alone
+- Webhook syncs, `reconcile` and the usage job hold no database connection while Stripe answers
+- `getEntitlement` and `getBillingStatus` accept a database or transaction as their second argument
+- `onError` option: called with every failure in the webhook handler and the usage job
+- Typed errors, all extending `BillingError`
+- Plan keys in results have the type of the config's keys
+- `@context-kit/billing/testing`: the stateful fake Stripe, signed webhook requests and sample configs, for a consumer's own tests
+- Usage source ids of up to 500 characters. One that does not fit Stripe's identifier is sent as its SHA-256
 - README guide "Adding billing to a Next.js app", with code that CI builds and runs in `e2e/billing-app`
 - Offline tests (fake Stripe on Stripe's fixtures, PGlite), a stripe-mock request-shape suite, Postgres concurrency tests, and a live sandbox suite that runs when `STRIPE_TEST_SECRET_KEY` is set

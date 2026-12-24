@@ -1,5 +1,7 @@
 import { and, eq } from "drizzle-orm";
 import type Stripe from "stripe";
+import { BillingError } from "./errors.js";
+import { isOurs } from "./ownership.js";
 import { billingLock } from "./locks.js";
 import { billingCustomer, billingSubscription } from "./schema/postgres.js";
 import { redact } from "./redact.js";
@@ -16,14 +18,14 @@ export interface ReconcileSummary {
 }
 
 /** Some customers could not be synced. The others were; `summary` counts what was done. */
-export class ReconcileError extends Error {
+export class ReconcileError extends BillingError {
+  override readonly name = "ReconcileError";
   constructor(
     readonly failures: { customerId: string; error: unknown }[],
     readonly summary: ReconcileSummary
   ) {
     const first = failures.slice(0, 5).map((f) => `${f.customerId}: ${redact(f.error instanceof Error ? f.error.message : String(f.error))}`);
     super(`${failures.length} customer failure(s) in reconcile. ${first.join("; ")}`);
-    this.name = "ReconcileError";
   }
 }
 
@@ -87,6 +89,7 @@ async function syncCustomer(ctx: BillingContext, customerId: string): Promise<Sy
  * mapped customer of a subject has no live subscription and exactly one other
  * customer of that subject has one, the mapping moves to that customer.
  * A customer that fails does not stop the others; ReconcileError is thrown at the end.
+ * Customers and subscriptions of other apps in the account are left alone.
  * It uses the list APIs throughout, never search, which can lag behind writes.
  */
 export async function reconcile(
@@ -109,7 +112,7 @@ export async function reconcile(
     const bySubject = new Map<string, Stripe.Customer[]>();
     for await (const customer of ctx.stripe.customers.list({ limit: 100 })) {
       const subjectId = customer.metadata?.subject_id;
-      if (!subjectId) continue;
+      if (!subjectId || !isOurs(ctx.config, customer.metadata)) continue;
       bySubject.set(subjectId, [...(bySubject.get(subjectId) ?? []), customer]);
     }
     for (const [subjectId, candidates] of bySubject) {
@@ -165,7 +168,7 @@ export async function reconcile(
     try {
       for (const result of await syncCustomer(ctx, id)) {
         if (result.outcome === "synced") summary.subscriptions++;
-        else summary.unknownSubject++;
+        else if (result.outcome !== "other_app") summary.unknownSubject++;
       }
     } catch (error) {
       // The customers after this one still need their repair.

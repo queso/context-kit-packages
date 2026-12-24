@@ -1,4 +1,5 @@
 import Stripe from "stripe";
+import { BillingConfigError } from "./errors.js";
 
 /**
  * The Stripe API version every request uses. It matches the version pinned by
@@ -30,7 +31,7 @@ const SECRET_KEY_PATTERN = /^(sk|rk)_(test|live)_/;
 export function createStripeClient(secretKey: string, options: StripeClientOptions = {}): Stripe {
   if (!SECRET_KEY_PATTERN.test(secretKey)) {
     // The key itself is never echoed: it may be a live credential pasted by mistake.
-    throw new Error(
+    throw new BillingConfigError(
       "createStripeClient needs a secret or restricted key (sk_test_, sk_live_, rk_test_ or rk_live_)"
     );
   }

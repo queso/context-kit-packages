@@ -40,6 +40,7 @@ const GUIDE_FILES = [
   "app/billing/[accountId]/page.tsx",
   "app/billing/[accountId]/change/page.tsx",
   "app/billing/[accountId]/success/page.tsx",
+  "tests/billing.test.ts",
 ];
 const CRON_SECRET = "consumer_check_cron";
 const WEBHOOK_SECRET = "whsec_consumer_check";
@@ -150,6 +151,17 @@ async function buildApp() {
     const run = await $`${bun} run ${script}`.cwd(app).env(env).nothrow().quiet();
     check(run.exitCode === 0, label, `${run.stdout}${run.stderr}`);
   }
+  // "fake stripe:" starts the fake's own error messages, which survive minification.
+  const inFake = await $`grep -rl ${"fake stripe:"} node_modules/@context-kit/billing/dist/testing/index.js`.cwd(app).nothrow().quiet();
+  const inBuild = await $`grep -rl ${"fake stripe:"} .next/server .next/static`.cwd(app).nothrow().quiet();
+  check(inFake.exitCode === 0 && inBuild.exitCode === 1, "the build contains none of @context-kit/billing/testing", `${inBuild.stdout}${inBuild.stderr}`);
+}
+
+/** The guide's own test: the app's webhook route and ledger against the package's fake Stripe. */
+async function runAppTests() {
+  console.log("\n== The app's tests, with @context-kit/billing/testing");
+  const run = await $`${bun} test tests`.cwd(app).env(env).nothrow().quiet();
+  check(run.exitCode === 0, "they pass", `${run.stdout}${run.stderr}`);
 }
 
 async function startServer(): Promise<Bun.Subprocess> {
@@ -249,6 +261,12 @@ async function checkHttp(sql: SQL) {
   check(signed.status === 200, "the webhook accepts a signed event (200)", signed.status);
   const live = await postEvent({ ...event, id: "evt_live", livemode: true }, WEBHOOK_SECRET);
   check(live.status === 500, "a live event is refused while the key is a sandbox key (500)", live.status);
+  const log = readFileSync(join(out, "server.log"), "utf8");
+  check(log.includes("evt_live") && log.includes("not of the same mode"), "the refusal reaches the app's logger through onError", log.slice(-2000));
+  // Another product in the same Stripe account. Stripe is not called for it either.
+  const theirs = { id: "sub_1", object: "subscription", metadata: { context_kit_billing: "another-app" } };
+  const foreign = await postEvent({ ...event, id: "evt_another_app", type: "customer.subscription.updated", data: { object: theirs } }, WEBHOOK_SECRET);
+  check(foreign.status === 200 && (await foreign.json()).outcome === "ignored", "another app's subscription event is acknowledged and ignored (200)", foreign.status);
   // A thin event of a type the package ignores, so nothing is fetched from Stripe either.
   const thin = { id: "evt_consumer_check_thin", object: "v2.core.event", type: "v1.customer.created", livemode: false, created: new Date().toISOString() };
   const crossed = await postEvent(thin, WEBHOOK_SECRET);
@@ -257,7 +275,7 @@ async function checkHttp(sql: SQL) {
   check(thinSigned.status === 200, "the same route accepts a signed thin event (200)", thinSigned.status);
   const rows = await sql`select stripe_event_id from billing_webhook_event order by 1`;
   const stored = rows.map((row: { stripe_event_id: string }) => row.stripe_event_id);
-  check(stored.join() === [event.id, thin.id].join(), "only the signed events are stored", stored);
+  check(stored.join() === ["evt_another_app", event.id, thin.id].join(), "only the signed events are stored", stored);
 }
 
 const admin = new SQL(serverUrl);
@@ -274,6 +292,7 @@ try {
   server = await startServer();
   await checkHttp(sql);
   await checkUsage(sql);
+  await runAppTests();
 } catch (error) {
   failure = error;
 } finally {

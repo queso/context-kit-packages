@@ -45,9 +45,9 @@ interface EntitlementBase {
 }
 
 /** A plan applies: the one paid for, or the config's `fallbackPlan`. */
-export interface PlanEntitlement extends EntitlementBase {
+export interface PlanEntitlement<Plan extends string = string> extends EntitlementBase {
   /** The plan whose limits apply right now. */
-  plan: string;
+  plan: Plan;
   /** What the plan includes in a full month, for display. */
   includedUnits: number;
   /** True when a paid plan applies (including inside the grace period). */
@@ -62,7 +62,7 @@ export interface NoPlanEntitlement extends EntitlementBase {
 }
 
 /** `plan === null` narrows to NoPlanEntitlement. */
-export type Entitlement = PlanEntitlement | NoPlanEntitlement;
+export type Entitlement<Plan extends string = string> = PlanEntitlement<Plan> | NoPlanEntitlement;
 
 const DAY_MS = 86_400_000;
 const GOOD_STANDING = new Set(["active", "trialing"]);

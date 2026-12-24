@@ -1,3 +1,4 @@
+import { BillingConfigError, BillingError } from "./errors.js";
 import type { BillingConfig, PlanDefinition } from "./types.js";
 
 function isNonNegativeInteger(n: number): boolean {
@@ -9,13 +10,17 @@ function isNonNegativeInteger(n: number): boolean {
  * typo in a plan table fails the deploy rather than a customer's checkout.
  */
 export function validateConfig(config: BillingConfig): BillingConfig {
+  // Part of idempotency keys and meter event identifiers, where ":" and "." end it, and which have a maximum length.
+  if (typeof config.app !== "string" || !/^[a-z0-9_-]{1,32}$/.test(config.app)) {
+    throw new BillingConfigError("billing config: app must be 1 to 32 lowercase letters, digits, - or _");
+  }
   const plans = Object.entries(config.plans);
   const fallback: unknown = config.fallbackPlan;
   if (fallback !== null && typeof fallback !== "string") {
-    throw new Error("billing config: fallbackPlan must be a key of plans, or null when there is no free tier");
+    throw new BillingConfigError("billing config: fallbackPlan must be a key of plans, or null when there is no free tier");
   }
   if (fallback !== null && !hasPlan(config, fallback)) {
-    throw new Error(`billing config: fallbackPlan "${fallback}" is not one of plans`);
+    throw new BillingConfigError(`billing config: fallbackPlan "${fallback}" is not one of plans`);
   }
 
   const lookupKeys = new Map<string, string>();
@@ -23,20 +28,20 @@ export function validateConfig(config: BillingConfig): BillingConfig {
 
   for (const [key, plan] of plans) {
     if (!isNonNegativeInteger(plan.includedUnits)) {
-      throw new Error(`billing config: plans.${key}.includedUnits must be a non-negative integer`);
+      throw new BillingConfigError(`billing config: plans.${key}.includedUnits must be a non-negative integer`);
     }
     if (key === config.fallbackPlan) {
       if (plan.priceLookupKey !== undefined) {
-        throw new Error(`billing config: the fallback plan "${key}" must not have a priceLookupKey`);
+        throw new BillingConfigError(`billing config: the fallback plan "${key}" must not have a priceLookupKey`);
       }
       continue;
     }
     if (!plan.priceLookupKey) {
-      throw new Error(`billing config: plan "${key}" needs a priceLookupKey`);
+      throw new BillingConfigError(`billing config: plan "${key}" needs a priceLookupKey`);
     }
     const clash = lookupKeys.get(plan.priceLookupKey);
     if (clash) {
-      throw new Error(
+      throw new BillingConfigError(
         `billing config: lookup key "${plan.priceLookupKey}" is used by both "${clash}" and "${key}"`
       );
     }
@@ -44,14 +49,14 @@ export function validateConfig(config: BillingConfig): BillingConfig {
   }
 
   if (!isNonNegativeInteger(config.gracePeriodDays)) {
-    throw new Error("billing config: gracePeriodDays must be a non-negative integer");
+    throw new BillingConfigError("billing config: gracePeriodDays must be a non-negative integer");
   }
   if (config.allowance !== undefined && config.allowance !== "prorated" && config.allowance !== "full") {
-    throw new Error('billing config: allowance must be "prorated" or "full"');
+    throw new BillingConfigError('billing config: allowance must be "prorated" or "full"');
   }
   const graceHours = config.invoiceGraceHours ?? 1;
   if (!isNonNegativeInteger(graceHours) || graceHours > 72) {
-    throw new Error("billing config: invoiceGraceHours must be an integer from 0 to 72");
+    throw new BillingConfigError("billing config: invoiceGraceHours must be an integer from 0 to 72");
   }
   return config;
 }
@@ -62,10 +67,10 @@ export function hasPlan(config: BillingConfig, key: string | null): key is strin
 }
 
 /** Thrown for a plan key that is not a plan the subject can buy: not in the config, or the fallback plan. */
-export class UnknownPlanError extends Error {
+export class UnknownPlanError extends BillingError {
+  override readonly name = "UnknownPlanError";
   constructor(readonly plan: string) {
     super(`"${plan}" is not a plan that can be bought`);
-    this.name = "UnknownPlanError";
   }
 }
 

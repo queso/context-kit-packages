@@ -1,19 +1,21 @@
 import { and, eq, inArray } from "drizzle-orm";
 import type Stripe from "stripe";
 import { lookupKeyForPlan } from "./config.js";
+import { BillingError, CatalogError, CheckoutSessionMismatchError } from "./errors.js";
+import { isOurs, otherApp, tag } from "./ownership.js";
 import { ensureCustomer, assertSubjectId, type CustomerDetails } from "./customers.js";
 import { billingCustomer, billingSubscription } from "./schema/postgres.js";
-import { syncSubscription, type SyncResult } from "./subscriptions.js";
+import { listSubscriptions, syncSubscription, type SyncResult } from "./subscriptions.js";
 import { billingLock } from "./locks.js";
 import type { BillingContext, BillingDb } from "./types.js";
 
 /** Statuses that still hold a live subscription; a second Checkout would double-bill. */
 const LIVE_STATUSES = ["active", "trialing", "past_due", "unpaid", "incomplete", "paused"];
 
-export class AlreadySubscribedError extends Error {
+export class AlreadySubscribedError extends BillingError {
+  override readonly name = "AlreadySubscribedError";
   constructor(readonly subjectId: string, readonly subscriptionId: string) {
     super(`subject ${subjectId} already has subscription ${subscriptionId}; change its plan instead of opening a new Checkout`);
-    this.name = "AlreadySubscribedError";
   }
 }
 
@@ -22,7 +24,8 @@ export class AlreadySubscribedError extends Error {
  * that Stripe canceled after failed payments. Send the customer to `url` to pay
  * it. Voiding the invoice in Stripe, or marking it uncollectible, lifts the refusal.
  */
-export class UnpaidInvoiceError extends Error {
+export class UnpaidInvoiceError extends BillingError {
+  override readonly name = "UnpaidInvoiceError";
   constructor(
     readonly subjectId: string,
     readonly invoiceId: string,
@@ -33,7 +36,6 @@ export class UnpaidInvoiceError extends Error {
     readonly url: string | null
   ) {
     super(`subject ${subjectId} has unpaid invoice ${invoiceId}; it has to be paid or voided before a new Checkout`);
-    this.name = "UnpaidInvoiceError";
   }
 }
 
@@ -53,24 +55,31 @@ export function indexByLookupKey<P extends { id: string; lookup_key: string | nu
     if (!p.lookup_key) continue;
     const other = out.get(p.lookup_key);
     if (other) {
-      throw new Error(`Lookup key "${p.lookup_key}" matches more than one active price (${other.id}, ${p.id}); archive one`);
+      throw new CatalogError(`Lookup key "${p.lookup_key}" matches more than one active price (${other.id}, ${p.id}); archive one`);
     }
     out.set(p.lookup_key, p);
   }
   return out;
 }
 
-/** Looks prices up by lookup key and fails with the missing keys named. */
+/** Refuses to use something another app made, which happens when two apps in one account chose the same names. */
+export function assertNotAnotherApps(config: BillingContext["config"], what: string, metadata: Stripe.Metadata | null | undefined): void {
+  const app = otherApp(config, metadata);
+  if (app) throw new CatalogError(`${what} belongs to app "${app}", not "${config.app}". Give each app its own lookup keys and meter event name`);
+}
+
+/** Looks this app's prices up by lookup key and fails with the missing keys named. */
 export async function resolvePricesByLookupKey(
-  stripe: Stripe,
+  ctx: Pick<BillingContext, "stripe" | "config">,
   lookupKeys: string[]
 ): Promise<Map<string, Stripe.Price>> {
-  const list = await stripe.prices.list({ lookup_keys: lookupKeys, active: true, limit: 10 });
+  const list = await ctx.stripe.prices.list({ lookup_keys: lookupKeys, active: true, limit: 10 });
   const found = indexByLookupKey(list.data);
   const missing = lookupKeys.filter((k) => !found.has(k));
   if (missing.length > 0) {
-    throw new Error(`No active Stripe price with lookup key ${missing.join(", ")}; run bootstrapCatalog first`);
+    throw new CatalogError(`No active Stripe price with lookup key ${missing.join(", ")}; run bootstrapCatalog first`);
   }
+  for (const [lookupKey, price] of found) assertNotAnotherApps(ctx.config, `Price ${price.id} (${lookupKey})`, price.metadata);
   return found;
 }
 
@@ -92,14 +101,14 @@ export function buildCheckoutParams(
     customer: input.customer,
     client_reference_id: input.subjectId,
     // Marks the session as this package's. A Payment Link URL can set client_reference_id, but not metadata.
-    metadata: { subject_id: input.subjectId },
+    metadata: tag(config, { subject_id: input.subjectId }),
     line_items: [
       { price: input.basePriceId, quantity: 1 },
       // Stripe: "Quantity should not be defined when recurring.usage_type=metered."
       { price: input.overagePriceId },
     ],
     subscription_data: {
-      metadata: { subject_id: input.subjectId },
+      metadata: tag(config, { subject_id: input.subjectId }),
       // Stripe computes the anchor when the subscription is created and
       // accounts for short months, so a session needs no expiry handling.
       ...(input.anchorToMonthStart
@@ -155,7 +164,7 @@ export async function createCheckoutSession(
   assertSubjectId(input.subjectId);
   const planLookupKey = lookupKeyForPlan(ctx.config, input.plan);
 
-  const prices = await resolvePricesByLookupKey(ctx.stripe, [planLookupKey, ctx.config.overage.priceLookupKey]);
+  const prices = await resolvePricesByLookupKey(ctx, [planLookupKey, ctx.config.overage.priceLookupKey]);
 
   const [live] = await ctx.db
     .select({ id: billingSubscription.stripeSubscriptionId })
@@ -168,8 +177,8 @@ export async function createCheckoutSession(
 
   // A Checkout can complete before its subscription is synced locally, so the
   // local check above is not enough: ask Stripe too.
-  const refuseSubscribed = async () => {
-    for await (const sub of ctx.stripe.subscriptions.list({ customer, status: "all", limit: 100 })) {
+  const refuseSubscribed = async (tx: BillingDb) => {
+    for (const sub of await listSubscriptions({ ...ctx, db: tx }, customer)) {
       if (LIVE_STATUSES.includes(sub.status)) throw new AlreadySubscribedError(input.subjectId, sub.id);
     }
   };
@@ -180,10 +189,12 @@ export async function createCheckoutSession(
   // Stripe calls and only blocks Checkouts for the same subject.
   return ctx.db.transaction(async (tx) => {
     await billingLock(tx, "checkout:" + input.subjectId);
-    await refuseSubscribed();
+    await refuseSubscribed(tx);
     // A new subscription must not be a way around the last one's unpaid invoice.
     for await (const invoice of ctx.stripe.invoices.list({ customer, status: "open", limit: 100 })) {
-      if (invoice.amount_remaining > 0 && invoice.parent?.subscription_details) {
+      const details = invoice.parent?.subscription_details;
+      // Without metadata the invoice does not say whose it is, so it counts.
+      if (invoice.amount_remaining > 0 && details && (!details.metadata || isOurs(ctx.config, details.metadata))) {
         throw new UnpaidInvoiceError(input.subjectId, invoice.id!, invoice.amount_remaining, invoice.currency, invoice.hosted_invoice_url ?? null);
       }
     }
@@ -198,7 +209,7 @@ export async function createCheckoutSession(
       anchorToMonthStart: input.anchorToMonthStart !== false,
     });
     const session = await ctx.stripe.checkout.sessions.create(params);
-    if (!session.url) throw new Error("Stripe returned a Checkout Session without a URL");
+    if (!session.url) throw new BillingError("Stripe returned a Checkout Session without a URL");
 
     // An older open session could be completed after this one, or after a
     // subscription starts, and would bill a second subscription. Expire them
@@ -212,10 +223,10 @@ export async function createCheckoutSession(
     try {
       let expiryFailed: unknown;
       for await (const old of ctx.stripe.checkout.sessions.list({ customer, status: "open", limit: 100 })) {
-        if (old.id === session.id) continue;
+        if (old.id === session.id || !isOurs(ctx.config, old.metadata)) continue;
         await ctx.stripe.checkout.sessions.expire(old.id).catch((err: unknown) => (expiryFailed ??= err));
       }
-      await refuseSubscribed();
+      await refuseSubscribed(tx);
       if (expiryFailed) throw expiryFailed;
     } catch (err) {
       // Its URL was never returned, so nobody can pay it even if this fails.
@@ -257,8 +268,8 @@ export async function completeCheckout(
 ): Promise<SyncResult | null> {
   // livemode is not compared with the key's mode: one database pairs with one Stripe mode (README, "one database per Stripe mode").
   const session = await ctx.stripe.checkout.sessions.retrieve(sessionId);
-  if (session.client_reference_id !== expected.subjectId) {
-    throw new Error("This Checkout Session belongs to another subject");
+  if (session.client_reference_id !== expected.subjectId || !isOurs(ctx.config, session.metadata)) {
+    throw new CheckoutSessionMismatchError(sessionId, expected.subjectId);
   }
   if (session.status !== "complete" || session.mode !== "subscription" || !session.subscription) return null;
 

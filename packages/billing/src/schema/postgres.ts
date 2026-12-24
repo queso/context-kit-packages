@@ -64,6 +64,8 @@ export const billingSubscription = pgTable(
     /** When the unpaid invoice was finalized; the grace period counts from here. */
     pastDueSince: timestamp("past_due_since", tz),
     livemode: boolean("livemode").notNull(),
+    /** Goes up with every write. A sync only writes over the version it read before asking Stripe. */
+    version: integer("version").default(1).notNull(),
     syncedAt: timestamp("synced_at", tz).notNull(),
   },
   (table) => [index("billing_subscription_subject_idx").on(table.subjectId)]
@@ -76,6 +78,8 @@ export const billingWebhookEvent = pgTable("billing_webhook_event", {
   objectId: text("object_id"),
   receivedAt: timestamp("received_at", tz).defaultNow().notNull(),
   processedAt: timestamp("processed_at", tz),
+  /** What became of it: processed, ignored (another app's, or nothing to do), or subject_mismatch. Null until processed. */
+  outcome: text("outcome"),
   lastError: text("last_error"),
 });
 
@@ -91,6 +95,8 @@ export const billingUsageReport = pgTable(
   "billing_usage_report",
   {
     sourceId: text("source_id").primaryKey(),
+    /** The meter event's `identifier` in Stripe: the app and the source id, or a hash of it when that is too long. */
+    identifier: text("identifier").notNull(),
     subjectId: text("subject_id").notNull(),
     eventName: text("event_name").notNull(),
     value: bigint("value", { mode: "number" }).notNull(),
@@ -107,6 +113,7 @@ export const billingUsageReport = pgTable(
   },
   (table) => [
     index("billing_usage_report_status_idx").on(table.status, table.createdAt),
+    index("billing_usage_report_identifier_idx").on(table.identifier),
     index("billing_usage_report_subject_idx").on(table.subjectId, table.occurredAt),
   ]
 );

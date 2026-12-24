@@ -2,12 +2,13 @@ import { eq } from "drizzle-orm";
 import type Stripe from "stripe";
 import { resolvePricesByLookupKey } from "./checkout.js";
 import { proratedAllowance } from "./allowance.js";
+import { BillingError, InvalidInputError } from "./errors.js";
 import { lookupKeyForPlan, UnknownPlanError } from "./config.js";
 import { holdingOf } from "./entitlement.js";
 import { assertSubjectId, getCustomerId } from "./customers.js";
 import { billingLock } from "./locks.js";
 import { billingSubscription } from "./schema/postgres.js";
-import { planKeyForPrice, splitItems, syncSubscription } from "./subscriptions.js";
+import { listSubscriptions, planKeyForPrice, splitItems, syncSubscription } from "./subscriptions.js";
 import type { BillingContext, BillingDb } from "./types.js";
 
 export type PlanChangeRefusal =
@@ -23,7 +24,8 @@ export type PlanChangeRefusal =
   | "unsupported_subscription";
 
 /** Thrown when a plan change is refused. Nothing was changed. */
-export class PlanChangeError extends Error {
+export class PlanChangeError extends BillingError {
+  override readonly name = "PlanChangeError";
   constructor(
     readonly reason: PlanChangeRefusal,
     message: string,
@@ -31,7 +33,6 @@ export class PlanChangeError extends Error {
     readonly status: string | null = null
   ) {
     super(message);
-    this.name = "PlanChangeError";
   }
 }
 
@@ -48,11 +49,11 @@ export interface PlanChangeInput {
   unitsUsed: number;
 }
 
-export interface PlanChangePreview {
+export interface PlanChangePreview<Plan extends string = string> {
   subscriptionId: string;
   /** Null when the current price is not a plan in the config. */
-  fromPlan: string | null;
-  toPlan: string;
+  fromPlan: Plan | null;
+  toPlan: Plan;
   currency: string;
   /** The allowance for the current month if the change were made now. */
   allowance: number;
@@ -68,10 +69,10 @@ export interface PlanChangePreview {
   nextInvoiceAt: Date | null;
 }
 
-export interface PlanChangeResult {
+export interface PlanChangeResult<Plan extends string = string> {
   subscriptionId: string;
-  fromPlan: string | null;
-  toPlan: string;
+  fromPlan: Plan | null;
+  toPlan: Plan;
   /**
    * False when Stripe made the change but the local row could not be refreshed.
    * The `customer.subscription.updated` webhook or `reconcile` refreshes it.
@@ -152,8 +153,7 @@ async function planChange(ctx: BillingContext, db: BillingDb, input: PlanChangeI
   const customerId = await getCustomerId(db, input.subjectId);
   if (!customerId) throw new PlanChangeError("no_active_subscription", `subject ${input.subjectId} has no subscription`);
 
-  const subs: Stripe.Subscription[] = [];
-  for await (const sub of ctx.stripe.subscriptions.list({ customer: customerId, status: "all", limit: 100 })) subs.push(sub);
+  const subs = await listSubscriptions({ ...ctx, db }, customerId);
   const active = subs.filter((s) => CHANGEABLE.has(s.status));
   const [sub] = active;
   if (!sub) {
@@ -180,7 +180,7 @@ async function planChange(ctx: BillingContext, db: BillingDb, input: PlanChangeI
     throw new PlanChangeError("current_plan", `subject ${input.subjectId} is already on plan "${input.plan}"`);
   }
 
-  const price = (await resolvePricesByLookupKey(ctx.stripe, [lookupKey])).get(lookupKey)!;
+  const price = (await resolvePricesByLookupKey(ctx, [lookupKey])).get(lookupKey)!;
   const [from, to] = [item.price.recurring, price.recurring];
   if (from?.interval !== to?.interval || from?.interval_count !== to?.interval_count) {
     throw unsupported(`price ${price.id} renews on another interval, which would move the billing anchor`);
@@ -197,7 +197,7 @@ async function planChange(ctx: BillingContext, db: BillingDb, input: PlanChangeI
 
 function targetLookupKey(ctx: BillingContext, input: PlanChangeInput): string {
   assertSubjectId(input.subjectId);
-  if (!Number.isInteger(input.unitsUsed) || input.unitsUsed < 0) throw new Error("unitsUsed must be a non-negative integer");
+  if (!Number.isInteger(input.unitsUsed) || input.unitsUsed < 0) throw new InvalidInputError("unitsUsed", "unitsUsed must be a non-negative integer");
   try {
     return lookupKeyForPlan(ctx.config, input.plan);
   } catch (err) {

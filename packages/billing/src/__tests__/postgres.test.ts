@@ -7,9 +7,9 @@ import { enqueueUsage, reportPendingUsage } from "../usage";
 import { processEvent } from "../webhooks";
 import { changePlan } from "../plan-change";
 import { syncSubscription } from "../subscriptions";
-import { FakeStripe } from "./helpers/fake-stripe";
-import { testConfig } from "./helpers/config";
-import eventFixture from "./fixtures/stripe/event.json";
+import { FakeStripe } from "../testing/fake-stripe";
+import { testConfig } from "../testing/config";
+import eventFixture from "../testing/fixtures/event.json";
 import type { BillingContext, BillingDb } from "../types";
 
 /**
@@ -121,7 +121,7 @@ describe.skipIf(!hasPostgres)("against a real Postgres server", () => {
     const summaries = await Promise.all([1, 2, 3, 4].map(() => reportPendingUsage(ctx, { limit: 30 })));
 
     const sentCalls = fake.requests.filter((r) => r.path === "/v1/billing/meter_events").map((r) => r.params.identifier);
-    expect(sentCalls.sort()).toEqual([...ids].sort());
+    expect(sentCalls.sort()).toEqual(ids.map((id) => `test:${id}`).sort());
     expect(summaries.reduce((n, s) => n + s.sent, 0)).toBe(30);
     const statuses = await db.select({ status: schema.billingUsageReport.status }).from(schema.billingUsageReport);
     expect(statuses.every((s) => s.status === "sent")).toBe(true);
@@ -176,54 +176,90 @@ describe.skipIf(!hasPostgres)("against a real Postgres server", () => {
     expect(await db.select().from(schema.billingSubscription)).toHaveLength(1);
   });
 
-  test("two concurrent syncs of one subscription leave Stripe's newer state, not the older one", async () => {
+  /** A client whose first request for sub_1 is answered only when `release` is called, after `onRead` ran. */
+  async function heldClient(fake: FakeStripe, onRead: () => void = () => {}) {
+    let reads = 0;
+    let started!: () => void;
+    const firstRead = new Promise<void>((r) => (started = r));
+    let release!: () => void;
+    const hold = new Promise<void>((r) => (release = r));
+    const fetchHeld = async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      const response = await fake.fetch(input, init);
+      if (url.includes("/v1/subscriptions/sub_1") && ++reads === 1) {
+        onRead();
+        started();
+        await hold;
+      }
+      return response;
+    };
+    const Stripe = (await import("stripe")).default;
+    const stripe = (await import("../stripe-client")).createStripeClient("sk_test_fake", {
+      httpClient: Stripe.createFetchHttpClient(fetchHeld as typeof fetch),
+      maxNetworkRetries: 0,
+    });
+    return { stripe, firstRead, release, reads: () => reads };
+  }
+
+  // The first sync reads Pro, Stripe moves to Team, and the first answer is slow.
+  // The second sync reads Team and stores it. The first must not write Pro over it.
+  test.each(["a new", "a stored"])("a slow answer never replaces the newer state another sync stored (%s subscription)", async (kind) => {
     const db = await setup();
     const fake = new FakeStripe();
     fake.addPrice({ id: "price_pro", lookupKey: "test_pro_monthly" });
     fake.addPrice({ id: "price_team", lookupKey: "test_team_monthly" });
-    fake.putSubscription({ id: "sub_1", customer: "cus_1", status: "active", priceIds: ["price_pro"], metadata: { subject_id: "1" } });
-
-    // The first retrieve sees Pro, and Stripe's state moves to Team right after
-    // it is read; its response is slow. The second retrieve sees Team and
-    // answers at once. Unserialized, the slow Pro write lands last.
-    let retrieves = 0;
-    let firstInFlight!: () => void;
-    const firstRetrieveStarted = new Promise<void>((r) => (firstInFlight = r));
-    let releaseFirst!: () => void;
-    const firstHold = new Promise<void>((r) => (releaseFirst = r));
-    const realFetch = fake.fetch;
-    const slowFirst = async (input: string | URL | Request, init?: RequestInit) => {
-      const url = String(input instanceof Request ? input.url : input);
-      if (!url.includes("/v1/subscriptions/sub_1")) return realFetch(input, init);
-      const n = ++retrieves;
-      const res = await realFetch(input, init);
-      if (n === 1) {
-        fake.putSubscription({ id: "sub_1", customer: "cus_1", status: "active", priceIds: ["price_team"], metadata: { subject_id: "1" } });
-        firstInFlight();
-        await firstHold;
-      }
-      return res;
-    };
-    const Stripe = (await import("stripe")).default;
-    const stripe = (await import("../stripe-client")).createStripeClient("sk_test_fake", {
-      httpClient: Stripe.createFetchHttpClient(slowFirst as typeof fetch),
-      maxNetworkRetries: 0,
-    });
-    const ctx: BillingContext = { db, stripe, config: testConfig };
+    const put = (priceId: string) =>
+      fake.putSubscription({ id: "sub_1", customer: "cus_1", status: "active", priceIds: [priceId], metadata: { subject_id: "1" } });
+    put("price_pro");
+    if (kind === "a stored") await syncSubscription({ db, stripe: fake.client(), config: testConfig }, "sub_1");
+    const held = await heldClient(fake, () => void put("price_team"));
+    const ctx: BillingContext = { db, stripe: held.stripe, config: testConfig };
 
     const first = syncSubscription(ctx, "sub_1");
-    await firstRetrieveStarted;
-    const second = syncSubscription(ctx, "sub_1");
-    // The second sync must be blocked on the advisory lock before the first
-    // is allowed to finish.
-    await waitForLockWaiter(db);
-    expect(retrieves).toBe(1);
-    releaseFirst();
-    await Promise.all([first, second]);
+    await held.firstRead;
+    // It does not wait for the first one, which is still waiting for Stripe.
+    await syncSubscription(ctx, "sub_1");
+    expect((await db.select().from(schema.billingSubscription))[0]?.planKey).toBe("team");
+    held.release();
+    await first;
 
+    expect((await db.select().from(schema.billingSubscription))[0]?.planKey).toBe("team");
+    // The first asked Stripe again instead of storing its old answer.
+    expect(held.reads()).toBe(3);
+  });
+
+  test("no connection is held while Stripe answers, so a pool of one still serves the app", async () => {
+    await setup();
+    const client = postgres(url, { max: 1, onnotice: () => {} });
+    clients.push(client);
+    const db = drizzle(client, { schema }) as unknown as BillingDb;
+    const fake = new FakeStripe();
+    fake.addPrice({ id: "price_pro", lookupKey: "test_pro_monthly" });
+    const sub = fake.putSubscription({ id: "sub_1", customer: "cus_1", status: "active", priceIds: ["price_pro"], metadata: { subject_id: "1" } });
+    const held = await heldClient(fake);
+    const ctx: BillingContext = { db, stripe: held.stripe, config: testConfig };
+
+    const webhook = processEvent(ctx, { ...structuredClone(eventFixture), id: "evt_1", type: "customer.subscription.updated", data: { object: sub } } as never);
+    await held.firstRead;
+    const query = await Promise.race([
+      db.execute(sql`select 1`).then(() => "answered"),
+      new Promise((r) => setTimeout(() => r("waited for Stripe"), 1000)),
+    ]);
+    held.release();
+    expect(query).toBe("answered");
+    expect(await webhook).toBe("processed");
+  });
+
+  test("many syncs of one subscription at once all end with Stripe's state", async () => {
+    const db = await setup();
+    const fake = new FakeStripe();
+    fake.addPrice({ id: "price_pro", lookupKey: "test_pro_monthly" });
+    fake.putSubscription({ id: "sub_1", customer: "cus_1", status: "active", priceIds: ["price_pro"], metadata: { subject_id: "1" } });
+    const ctx: BillingContext = { db, stripe: fake.client(), config: testConfig };
+    const results = await Promise.all(Array.from({ length: 10 }, () => syncSubscription(ctx, "sub_1")));
+    expect(results.every((r) => r.outcome === "synced")).toBe(true);
     const [row] = await db.select().from(schema.billingSubscription);
-    expect(row?.planKey).toBe("team");
-    expect(retrieves).toBe(2);
+    expect(row).toMatchObject({ planKey: "pro", version: 10 });
   });
 
   test("a second plan change waits for the first and is refused, so Stripe prorates once", async () => {

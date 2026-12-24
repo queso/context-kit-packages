@@ -2,10 +2,10 @@ import { getEntitlement, type EntitlementReason } from "./entitlement.js";
 import type { BillingContext } from "./types.js";
 
 /** What a billing page shows about a subject's plan. Usage totals are in the app's own ledger. */
-export interface BillingStatus {
+export interface BillingStatus<Plan extends string = string> {
   subjectId: string;
   /** The plan whose limits apply now: the paid one or the config's `fallbackPlan`. Null when there is none. */
-  plan: string | null;
+  plan: Plan | null;
   /** What the plan includes in a full month. 0 when `plan` is null. */
   includedUnits: number;
   /** The units for this calendar month. Differs from `includedUnits` when the plan started, changed or ended in it. */

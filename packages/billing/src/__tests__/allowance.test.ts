@@ -9,9 +9,9 @@ import { syncSubscription } from "../subscriptions";
 import { processEvent } from "../webhooks";
 import { billingCustomer, billingSubscription } from "../schema/postgres";
 import { createTestDb } from "./helpers/db";
-import { FakeStripe, type SubscriptionSpec } from "./helpers/fake-stripe";
-import { noFreePlanConfig, testConfig } from "./helpers/config";
-import eventFixture from "./fixtures/stripe/event.json";
+import { FakeStripe, type SubscriptionSpec } from "../testing/fake-stripe";
+import { noFreePlanConfig, testConfig } from "../testing/config";
+import eventFixture from "../testing/fixtures/event.json";
 import type { BillingContext } from "../types";
 
 const unix = (iso: string) => Date.parse(iso) / 1000;

@@ -9,8 +9,8 @@ import {
 import { UnknownPlanError } from "../config";
 import { billingCustomer, billingSubscription } from "../schema/postgres";
 import { createTestDb } from "./helpers/db";
-import { FakeStripe } from "./helpers/fake-stripe";
-import { testConfig } from "./helpers/config";
+import { FakeStripe } from "../testing/fake-stripe";
+import { testConfig } from "../testing/config";
 import type { BillingContext } from "../types";
 
 const NOW = new Date("2026-01-20T15:30:00Z");
@@ -285,7 +285,7 @@ describe("createCheckoutSession: a second subscription or an unpaid invoice", ()
 
   test("the session names its subject in metadata, which a Payment Link URL cannot set", async () => {
     await createCheckoutSession(ctx, input);
-    expect(checkoutCreates()[0]?.params.metadata).toEqual({ subject_id: "100" });
+    expect(checkoutCreates()[0]?.params.metadata).toEqual({ subject_id: "100", context_kit_billing: "test" });
   });
 });
 

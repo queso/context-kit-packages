@@ -3,6 +3,8 @@ import type Stripe from "stripe";
 import { monthStartUtc } from "./allowance.js";
 import { billingCustomer, billingSubscription, billingUsageReport } from "./schema/postgres.js";
 import { PRINTABLE_ASCII } from "./customers.js";
+import { BillingError, InvalidInputError, UsageNotBilledError } from "./errors.js";
+import { notify } from "./on-error.js";
 import { redact } from "./redact.js";
 import type { BillingContext } from "./types.js";
 
@@ -17,12 +19,14 @@ const STRIPE_MAX_EVENT_AGE_MS = 35 * DAY_MS;
  */
 const RESEND_WINDOW_MS = 20 * HOUR_MS;
 /** Stripe's maximum `identifier` length. */
-const MAX_SOURCE_ID_LENGTH = 100;
+const MAX_IDENTIFIER_LENGTH = 100;
+/** Keeps the primary key well inside what a Postgres index entry can hold. */
+const MAX_SOURCE_ID_LENGTH = 500;
 /** Statuses after which a subscription bills nothing new. A paused subscription creates no invoices. */
 const ENDED_STATUSES = new Set(["canceled", "incomplete_expired", "paused"]);
 
 function assertNonNegativeInteger(name: string, n: number): void {
-  if (!Number.isInteger(n) || n < 0) throw new Error(`${name} must be a non-negative integer, got ${n}`);
+  if (!Number.isInteger(n) || n < 0) throw new InvalidInputError(name, `${name} must be a non-negative integer, got ${n}`);
 }
 
 /**
@@ -65,13 +69,31 @@ export function computeOverage(input: { allowance: number; usedBefore: number; u
 }
 
 export interface UsageRecord {
-  /** Unique id of the usage source across all subjects, e.g. the ledger's run id. Printable ASCII. Becomes the meter event identifier. */
+  /** Unique id of the usage source across all subjects, e.g. the ledger's run id. Printable ASCII, at most 500 characters. */
   sourceId: string;
   subjectId: string;
   /** Units to bill (the overage part, for the overage meter). A non-negative integer. */
   value: number;
   /** When the usage happened. Sent as the meter event timestamp, so it lands in the matching period. */
   occurredAt: Date;
+}
+
+/**
+ * The `identifier` of a source's meter event. Stripe refuses a repeated one within
+ * an account, so it carries the app: two apps can both have a run 42. When that is
+ * longer than Stripe allows, the source id is replaced by its SHA-256 hash. The
+ * separator differs, so a hash can never equal another row's own id.
+ */
+export async function meterIdentifier(app: string, sourceId: string): Promise<string> {
+  const plain = `${app}:${sourceId}`;
+  if (plain.length <= MAX_IDENTIFIER_LENGTH) return plain;
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(sourceId)));
+  return `${app}.${Array.from(hash, (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+}
+
+/** Whether an identifier in a meter error report was made by this app. */
+export function isOwnIdentifier(app: string, identifier: string): boolean {
+  return identifier.startsWith(`${app}:`) || identifier.startsWith(`${app}.`);
 }
 
 export type EnqueueResult = "enqueued" | "skipped" | "duplicate" | "conflict";
@@ -88,11 +110,9 @@ export type EnqueueResult = "enqueued" | "skipped" | "duplicate" | "conflict";
  */
 export async function enqueueUsage(ctx: BillingContext, record: UsageRecord): Promise<EnqueueResult> {
   if (!record.sourceId || record.sourceId.length > MAX_SOURCE_ID_LENGTH) {
-    throw new Error(`sourceId must be 1 to ${MAX_SOURCE_ID_LENGTH} characters`);
+    throw new InvalidInputError("sourceId", `sourceId must be 1 to ${MAX_SOURCE_ID_LENGTH} characters`);
   }
-  if (!PRINTABLE_ASCII.test(record.sourceId)) throw new Error("sourceId must be printable ASCII");
-  // A meter error report naming it would be read as an idempotency key, and so as another row.
-  if (record.sourceId.startsWith(IDEMPOTENCY_PREFIX)) throw new Error(`sourceId must not start with ${IDEMPOTENCY_PREFIX}`);
+  if (!PRINTABLE_ASCII.test(record.sourceId)) throw new InvalidInputError("sourceId", "sourceId must be printable ASCII");
   assertNonNegativeInteger("value", record.value);
 
   const status = record.value === 0 ? "skipped" : "pending";
@@ -100,6 +120,7 @@ export async function enqueueUsage(ctx: BillingContext, record: UsageRecord): Pr
     .insert(billingUsageReport)
     .values({
       sourceId: record.sourceId,
+      identifier: await meterIdentifier(ctx.config.app, record.sourceId),
       subjectId: record.subjectId,
       eventName: ctx.config.overage.meterEventName,
       value: record.value,
@@ -142,7 +163,8 @@ export type BlockedReason = "authentication" | "permission" | "meter" | "unexpec
  * is fixed; nothing is marked failed. Run the reporter from a job whose errors
  * page someone.
  */
-export class UsageReportingBlockedError extends Error {
+export class UsageReportingBlockedError extends BillingError {
+  override readonly name = "UsageReportingBlockedError";
   constructor(
     readonly reason: BlockedReason,
     message: string,
@@ -151,7 +173,6 @@ export class UsageReportingBlockedError extends Error {
     readonly stripeCode?: string
   ) {
     super(`usage reporting blocked (${reason}): ${message}`);
-    this.name = "UsageReportingBlockedError";
   }
 }
 
@@ -159,12 +180,12 @@ type Row = typeof billingUsageReport.$inferSelect;
 
 /** The meter event for one outbox row, separated out so its shape can be checked against stripe-mock. */
 export function buildMeterEventParams(
-  row: Pick<Row, "eventName" | "sourceId" | "occurredAt" | "value">,
+  row: Pick<Row, "eventName" | "identifier" | "occurredAt" | "value">,
   stripeCustomerId: string
 ): Stripe.Billing.MeterEventCreateParams {
   return {
     event_name: row.eventName,
-    identifier: row.sourceId,
+    identifier: row.identifier,
     timestamp: Math.floor(row.occurredAt.getTime() / 1000),
     payload: { stripe_customer_id: stripeCustomerId, value: String(row.value) },
   };
@@ -257,15 +278,16 @@ function classify(err: unknown, identifier: string): Classified {
   return { kind: "blocked", reason: "unexpected" };
 }
 
-const IDEMPOTENCY_PREFIX = "context-kit-billing:meter:";
+// An app name has no "/", so no identifier starts like this.
+const IDEMPOTENCY_PREFIX = "context-kit-billing/meter/";
 
 /** The idempotency key of one attempt to send a row. Never the same twice. */
-function idempotencyKey(sourceId: string): string {
-  return `${IDEMPOTENCY_PREFIX}${sourceId}:${crypto.randomUUID()}`;
+function idempotencyKey(identifier: string): string {
+  return `${IDEMPOTENCY_PREFIX}${identifier}:${crypto.randomUUID()}`;
 }
 
-/** The source id inside an idempotency key made by this package, or null for any other string. */
-export function sourceIdFromIdempotencyKey(key: string): string | null {
+/** The identifier inside an idempotency key made by this package, or null for any other string. */
+export function identifierFromIdempotencyKey(key: string): string | null {
   return key.startsWith(IDEMPOTENCY_PREFIX) ? key.slice(IDEMPOTENCY_PREFIX.length).replace(/:[0-9a-f-]{36}$/, "") : null;
 }
 
@@ -311,9 +333,12 @@ function wasCutShort(s: SubscriptionRow): boolean {
   return s.endedAt !== null && s.end !== null && s.endedAt < s.end;
 }
 
+/** `error` is what `onError` gets. */
 type Outcome =
-  | { kind: "sent" | "retry" | "failed" | "late" | "needsReview" }
-  | { kind: "blocked"; reason: BlockedReason; message: string; stopAll: boolean; statusCode?: number; stripeCode?: string };
+  | { kind: "sent" }
+  | { kind: "retry"; error?: unknown }
+  | { kind: "failed" | "late" | "needsReview"; error: UsageNotBilledError }
+  | { kind: "blocked"; error: unknown; reason: BlockedReason; message: string; stopAll: boolean; statusCode?: number; stripeCode?: string };
 
 async function reportOne(ctx: BillingContext, row: Row, leaseId: string, now: Date, cache: RunCache): Promise<Outcome> {
   const db = ctx.db;
@@ -324,6 +349,13 @@ async function reportOne(ctx: BillingContext, row: Row, leaseId: string, now: Da
       .update(billingUsageReport)
       .set({ ...set, leaseId: null, leaseExpiresAt: null })
       .where(and(eq(billingUsageReport.sourceId, row.sourceId), eq(billingUsageReport.leaseId, leaseId)));
+
+  /** Ends a row that will not be billed. */
+  const giveUp = async (status: UsageNotBilledError["status"], reason: string | null, cause?: unknown): Promise<Outcome> => {
+    await finish({ status, lastError: reason });
+    const error = new UsageNotBilledError(status, reason ?? "its invoice was already finalized", cause === undefined ? undefined : { cause });
+    return { kind: status === "needs_review" ? "needsReview" : status, error };
+  };
 
   let customer: { id: string } | undefined;
   if (cache.customers.has(row.subjectId)) {
@@ -336,8 +368,7 @@ async function reportOne(ctx: BillingContext, row: Row, leaseId: string, now: Da
     cache.customers.set(row.subjectId, customer);
   }
   if (row.firstAttemptAt && now.getTime() - row.firstAttemptAt.getTime() >= RESEND_WINDOW_MS) {
-    await finish({ status: "needs_review", lastError: row.lastError ?? "unsent past the resend window" });
-    return { kind: "needsReview" };
+    return giveUp("needs_review", row.lastError ?? "unsent past the resend window");
   }
 
   if (!customer) {
@@ -382,8 +413,7 @@ async function reportOne(ctx: BillingContext, row: Row, leaseId: string, now: Da
     return { kind: "retry" };
   }
   if (!sub.overagePriceId) {
-    await finish({ status: "failed", lastError: "no_overage_price" });
-    return { kind: "failed" };
+    return giveUp("failed", "no_overage_price");
   }
   // The late-usage window below steps back one calendar month, which is only
   // right for monthly subscriptions. Anything else is refused loudly rather
@@ -395,7 +425,7 @@ async function reportOne(ctx: BillingContext, row: Row, leaseId: string, now: Da
     // newer billable rows. It does not start the resend clock (firstAttemptAt),
     // since nothing was sent.
     await finish({ lastError: message, attempts: row.attempts + 1 });
-    return { kind: "blocked", reason: "unsupported_period", message, stopAll: false };
+    return { kind: "blocked", error: new BillingError(message), reason: "unsupported_period", message, stopAll: false };
   }
 
   const graceMs = (ctx.config.invoiceGraceHours ?? 1) * HOUR_MS;
@@ -408,15 +438,12 @@ async function reportOne(ctx: BillingContext, row: Row, leaseId: string, now: Da
   const cut = live && live.start && live.start <= row.occurredAt ? undefined : subs.find((s) => wasCutShort(s) && row.occurredAt < s.endedAt!);
   if (cut?.start && row.occurredAt >= previousMonthStart(cut.start)) {
     if (row.occurredAt >= cut.start) {
-      await finish({ status: "failed", lastError: "canceled_without_final_invoice" });
-      return { kind: "failed" };
+      return giveUp("failed", "canceled_without_final_invoice");
     }
     if (now.getTime() < cut.start.getTime() + graceMs) {
-      await finish({ status: "failed", lastError: "canceled_before_invoice_finalized" });
-      return { kind: "failed" };
+      return giveUp("failed", "canceled_before_invoice_finalized");
     }
-    await finish({ status: "late", lastError: null });
-    return { kind: "late" };
+    return giveUp("late", null);
   }
 
   // `periodStart` is where the current period begins; the invoice for the period
@@ -426,8 +453,7 @@ async function reportOne(ctx: BillingContext, row: Row, leaseId: string, now: Da
     // An ended subscription bills its last period on a final invoice and nothing after it.
     const endedAt = wasCutShort(sub) ? sub.endedAt! : (sub.end ?? sub.start);
     if (row.occurredAt >= endedAt) {
-      await finish({ status: "failed", lastError: "no_active_subscription" });
-      return { kind: "failed" };
+      return giveUp("failed", "no_active_subscription");
     }
     periodStart = endedAt;
   } else {
@@ -442,8 +468,7 @@ async function reportOne(ctx: BillingContext, row: Row, leaseId: string, now: Da
   if ((fromPreviousPeriod && !previousInvoiceOpen) || olderThanPreviousPeriod || tooOldForStripe) {
     // Stripe would accept it into meter summaries but never bill it, so it is
     // written off here where it is visible.
-    await finish({ status: "late", lastError: null });
-    return { kind: "late" };
+    return giveUp("late", null);
   }
 
   // Record the attempt before calling Stripe, so a crash mid-call still starts
@@ -467,10 +492,10 @@ async function reportOne(ctx: BillingContext, row: Row, leaseId: string, now: Da
     // errors included, so one key would turn a server error or a meter that was
     // inactive for a while into a permanent failure. Duplicates across attempts are refused by `identifier`.
     await ctx.stripe.billing.meterEvents.create(buildMeterEventParams(row, customer.id), {
-      idempotencyKey: idempotencyKey(row.sourceId),
+      idempotencyKey: idempotencyKey(row.identifier),
     });
   } catch (err) {
-    const c = classify(err, row.sourceId);
+    const c = classify(err, row.identifier);
     const e = err as StripeErrorLike;
     const message = redact(e?.message ?? String(err));
     if (c.kind === "duplicate") {
@@ -479,11 +504,10 @@ async function reportOne(ctx: BillingContext, row: Row, leaseId: string, now: Da
     }
     if (c.kind === "transient") {
       await finish({ lastError: message });
-      return { kind: "retry" };
+      return { kind: "retry", error: err };
     }
     if (c.kind === "row") {
-      await finish({ status: "failed", lastError: message });
-      return { kind: "failed" };
+      return giveUp("failed", message, err);
     }
     // Stripe refused the request before doing anything, so this attempt does
     // not count toward the resend window. A bad key, permission or meter fails
@@ -498,6 +522,7 @@ async function reportOne(ctx: BillingContext, row: Row, leaseId: string, now: Da
     });
     return {
       kind: "blocked",
+      error: err,
       reason: c.reason,
       message,
       stopAll,
@@ -516,8 +541,8 @@ async function reportOne(ctx: BillingContext, row: Row, leaseId: string, now: Da
  * Rows are claimed with a five-minute lease in one short statement
  * (`FOR UPDATE SKIP LOCKED` inside an UPDATE), and Stripe is called outside any
  * transaction, so no connection or row lock is held while Stripe answers.
- * Concurrent reporters claim disjoint rows. The meter event carries the row's
- * source id as its `identifier`, so a resend after a lost response is refused
+ * Concurrent reporters claim disjoint rows. The meter event carries an
+ * `identifier` made from the row's source id, so a resend after a lost response is refused
  * by Stripe as a duplicate and the row ends as sent, not billed twice.
  *
  * Throws UsageReportingBlockedError when a configuration problem stops
@@ -571,9 +596,11 @@ export async function reportPendingUsage(
           .set({ lastError: message, attempts: sql`${billingUsageReport.attempts} + 1`, leaseId: null, leaseExpiresAt: null })
           .where(and(eq(billingUsageReport.sourceId, row.sourceId), eq(billingUsageReport.leaseId, leaseId)))
           .catch(() => {});
+        notify(ctx, err, { source: "usage", sourceId: row.sourceId, subjectId: row.subjectId });
         summary.retry++;
         continue;
       }
+      if ("error" in outcome) notify(ctx, outcome.error, { source: "usage", sourceId: row.sourceId, subjectId: row.subjectId });
       if (outcome.kind !== "blocked") {
         summary[outcome.kind]++;
         continue;

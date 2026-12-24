@@ -9,7 +9,8 @@ The design, with the Stripe documentation it relies on, is in [issue #7](https:/
 - **Subject.** The package bills a *subject*: an opaque string id (printable ASCII) the app chooses for whatever pays (a team, an org, a GitHub account). It has no notion of users. Deciding whether the signed-in person may act for a subject is the app's job, inside every Server Action.
 - **Plans.** Stripe holds products and amounts. The app's config maps each plan to a price `lookup_key` and the units it includes per period.
 - **Overage.** One metered per-unit price, shared by every plan, fed by a Billing Meter. The app decides how much of each usage record is above the allowance (`computeOverage`) and enqueues it; a reporter sends it to Stripe.
-- **State.** Webhooks never apply their payload. Each event names an object; the package fetches it from Stripe and replaces the stored row, so repeated and out-of-order deliveries converge on Stripe's current state. Fetch and store for one subscription run under a Postgres advisory lock keyed on its id, so two concurrent deliveries cannot leave the older state stored.
+- **State.** Webhooks never apply their payload. Each event names an object; the package fetches it from Stripe and replaces the stored row, so repeated and out-of-order deliveries converge on Stripe's current state. A stored row has a version, and a fetched state is only written if the version is still the one read before the fetch. Otherwise Stripe is asked again, so two concurrent deliveries cannot leave the older state stored.
+- **App.** Everything the package creates in Stripe carries the config's `app` in its metadata. What does not carry it belongs to something else in the account and is left alone, see [Several apps in one Stripe account](#several-apps-in-one-stripe-account).
 - **Subject of a subscription.** The `billing_customer` mapping decides it; the subscription's `metadata.subject_id` is only a fallback for a customer not mapped yet. If the two disagree, the event is flagged `subject_mismatch` and a new subscription is not stored. One that was stored before keeps its subject and still follows Stripe, so a cancellation ends the plan. An event whose subject is not known yet is answered with 500 and left unprocessed, so Stripe retries it once the customer is mapped.
 
 Stripe API version: `2026-12-16.endive`, pinned to match stripe-node 23.4.0.
@@ -18,7 +19,7 @@ Stripe API version: `2026-12-16.endive`, pinned to match stripe-node 23.4.0.
 
 Follow the steps in order. The code is the app in [`e2e/billing-app`](https://github.com/queso/context-kit-packages/tree/main/e2e/billing-app), which CI installs, migrates, typechecks, builds and runs with Next.js 16.4.6, TypeScript 7.0, Drizzle 0.45.3 and Postgres. Its subject is an account in the app's `accounts` table.
 
-You need Next.js with the App Router, Postgres, Drizzle, and a Stripe sandbox. **Use one Stripe account per app.** Subject ids, plan keys and meter identifiers carry no app name, so two apps in one account can attach each other's subscriptions. The account owner's part is listed in [What the account owner creates in Stripe](#what-the-account-owner-creates-in-stripe).
+You need Next.js with the App Router, Postgres, Drizzle, and a Stripe sandbox. The Stripe account may be shared with other products, see [Several apps in one Stripe account](#several-apps-in-one-stripe-account). The account owner's part is listed in [What the account owner creates in Stripe](#what-the-account-owner-creates-in-stripe).
 
 ### Step 1. Install
 
@@ -69,34 +70,42 @@ Your app owns the migration history. A package upgrade that changes a table show
 
 ```ts
 // lib/billing.ts
-import { type Billing, createBilling } from "@context-kit/billing"
+import { type BillingConfig, createBilling } from "@context-kit/billing"
 import { db } from "@/db"
 
-let instance: Billing | undefined
+export const billingConfig = {
+  app: "oktomerge", // on everything the package creates in Stripe, never change it
+  plans: {
+    pro: { includedUnits: 250, priceLookupKey: "okm_pro_monthly" },
+    team: { includedUnits: 750, priceLookupKey: "okm_team_monthly" },
+    fleet: { includedUnits: 2000, priceLookupKey: "okm_fleet_monthly" },
+  },
+  fallbackPlan: null,
+  overage: { priceLookupKey: "okm_credit_overage", meterEventName: "okm_credits" },
+  gracePeriodDays: 7,
+  invoiceGraceHours: 23, // an hour less than the setting in Stripe, see step 12
+} satisfies BillingConfig
 
-export function getBilling(): Billing {
-  instance ??= createBilling({
+const create = () =>
+  createBilling({
     db,
     secretKey: process.env.STRIPE_SECRET_KEY ?? "",
     webhookSecret: process.env.STRIPE_WEBHOOK_SECRET,
     meterErrorWebhookSecret: process.env.STRIPE_METER_ERROR_WEBHOOK_SECRET,
-    config: {
-      plans: {
-        pro: { includedUnits: 250, priceLookupKey: "okm_pro_monthly" },
-        team: { includedUnits: 750, priceLookupKey: "okm_team_monthly" },
-        fleet: { includedUnits: 2000, priceLookupKey: "okm_fleet_monthly" },
-      },
-      fallbackPlan: null,
-      overage: { priceLookupKey: "okm_credit_overage", meterEventName: "okm_credits" },
-      gracePeriodDays: 7,
-      invoiceGraceHours: 23, // an hour less than the setting in Stripe, see step 12
-    },
+    config: billingConfig,
+    onError: (error, context) => console.error("billing", context, error), // your logger
   })
-  return instance
-}
+
+let instance: ReturnType<typeof create> | undefined
+
+export const getBilling = () => (instance ??= create())
 ```
 
-The instance is made on first use because `next build` loads every route, and a build usually has no Stripe key. `createBilling` validates the config and throws on a bad plan table.
+The instance is made on first use because `next build` loads every route, and a build usually has no Stripe key. `createBilling` validates the config and throws on a bad plan table. It also reads the plan keys, so `plan` in every result has the type `"pro" | "team" | "fleet" | null`.
+
+`app` is a short name for your app (1 to 32 lowercase letters, digits, `-` or `_`). Start your lookup keys and the meter event name with a prefix of your own, like `okm_` here: Stripe keeps those names per account.
+
+`onError` gets every failure in the webhook handler and the usage job, see [Errors in your logger](#errors-in-your-logger).
 
 `fallbackPlan: null` means there is no free tier: a subject without a qualifying subscription has no plan and no included units. An app with a free tier names it instead. That plan has no price, because nobody pays for it:
 
@@ -149,6 +158,8 @@ export async function POST(request: Request) {
   return getBilling().webhookHandler(request)
 }
 ```
+
+The app's database pool can be small: see [Database connections](#database-connections).
 
 The handler reads the raw body with `request.text()`, as signature verification requires. Do not put sign-in checks in front of this route.
 
@@ -449,17 +460,16 @@ export async function recordUsage(
 ) {
   const billing = getBilling()
   const subjectId = String(run.accountId)
-  // Before the transaction, so it does not need a second connection while holding one.
-  const current = await billing.getEntitlement(subjectId)
-  // The current allowance applies. The one that let the run in applies when the plan has ended since, or when the run belongs to an earlier month.
-  const thisMonth = month(run.receivedAt) === month(new Date())
-  const { paid, allowance } = current.paid && thisMonth ? current : admitted
-
   await db.transaction(async (tx) => {
     // One run at a time per account, so two concurrent runs cannot read the same total.
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`usage:${subjectId}`}))`)
     const inserted = await tx.insert(usageRecords).values(run).onConflictDoNothing().returning()
     if (inserted.length === 0) return // this run is already recorded
+
+    // The current allowance applies. The one that let the run in applies when the plan has ended since, or when the run belongs to an earlier month.
+    const current = await billing.getEntitlement(subjectId, tx)
+    const thisMonth = month(run.receivedAt) === month(new Date())
+    const { paid, allowance } = current.paid && thisMonth ? current : admitted
 
     const usedBefore = await creditsUsed(run.accountId, run.receivedAt, run.runId, tx)
     const overage = paid ? computeOverage({ allowance, usedBefore, units: run.credits }) : 0
@@ -472,7 +482,7 @@ export async function recordUsage(
 - `usageRecords` is the app's own ledger table, with one row per run and the run id as primary key.
 - The month is the UTC calendar month, which is Stripe's billing period for subscriptions this package creates.
 - Credits paid for by a trial or launch grant are not part of the plan's allowance. Leave them out of `usedBefore`, `units` and the `unitsUsed` of a plan change.
-- `sourceId` must be unique across all subjects, printable ASCII, and at most 100 characters. It must not start with `context-kit-billing:meter:`. An id that a customer can choose needs the subject in front of it.
+- `sourceId` must be unique across all subjects, printable ASCII, and at most 500 characters. An id that a customer can choose needs the subject in front of it.
 
 Then send what is enqueued. Call this route every minute from your scheduler (Vercel Cron, a Kubernetes CronJob, or any other that can send a header) with `Authorization: Bearer <CRON_SECRET>`:
 
@@ -509,7 +519,7 @@ select source_id, last_error from billing_usage_report where status in ('failed'
 select stripe_event_id, type, last_error from billing_webhook_event where last_error is not null;
 ```
 
-In the second query, `subject_mismatch` means that someone may be paying for a plan they do not have. `resource_missing` is an object deleted in Stripe.
+`onError` gets the same failures as they happen. In the second query, `subject_mismatch` means that someone may be paying for a plan they do not have. `resource_missing` is an object deleted in Stripe.
 
 ### Step 12. Check the Stripe settings
 
@@ -523,7 +533,74 @@ These are account settings that Stripe's API does not cover, so they are set by 
 
 `gracePeriodDays` in the config decides when an overdue subject loses the plan. Keep it no longer than Stripe's retry schedule, since a canceled subscription ends the plan at once.
 
-### Step 13. Try it in the sandbox
+### Step 13. Test your own wiring
+
+`@context-kit/billing/testing` has the fake Stripe the package's own tests use. It keeps state in memory and is reached through the real Stripe client, so your routes and ledger run as they do in production, without a key. The main entry does not import it, so it is not in your build.
+
+```ts
+// tests/billing.test.ts
+import { expect, mock, test } from "bun:test"
+import { createBilling } from "@context-kit/billing"
+import { FakeStripe, signedWebhookRequest, stripeEvent } from "@context-kit/billing/testing"
+import { db } from "@/db"
+import { billingConfig } from "@/lib/billing"
+
+const secret = "whsec_test"
+const fake = new FakeStripe({ app: billingConfig.app })
+const prices = fake.addCatalog(billingConfig)
+const billing = createBilling({ db, stripe: fake.client(), webhookSecret: secret, config: billingConfig })
+mock.module("@/lib/billing", () => ({ billingConfig, getBilling: () => billing }))
+
+// Imported after the mock, so they use the fake.
+const { POST } = await import("@/app/api/billing/webhook/route")
+const { recordUsage } = await import("@/lib/usage")
+
+const now = new Date()
+const month = (offset: number) => Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + offset, 1) / 1000
+
+test("a paid subscription gives the account its plan, and usage above it reaches Stripe", async () => {
+  const subscription = fake.putSubscription({
+    id: "sub_test",
+    customer: "cus_test",
+    status: "active",
+    priceIds: [prices.pro, prices.overage],
+    metadata: { subject_id: "901" },
+    periodStart: month(0),
+    periodEnd: month(1),
+  })
+  const event = stripeEvent("customer.subscription.created", subscription)
+  const response = await POST(await signedWebhookRequest(event, { secret }))
+  expect(response.status).toBe(200)
+
+  const entitlement = await billing.getEntitlement("901")
+  expect(entitlement).toMatchObject({ plan: "pro", paid: true, allowance: 250 })
+
+  await recordUsage({ runId: "run_test", accountId: 901, credits: 260, receivedAt: now }, entitlement)
+  await billing.reportPendingUsage()
+  expect(fake.meterEvents).toMatchObject([
+    { event_name: "okm_credits", identifier: "oktomerge:run_test", payload: { stripe_customer_id: "cus_test", value: "10" } },
+  ])
+})
+
+test("the billing page's portal button fails the way the app expects without a customer", async () => {
+  await expect(billing.createPortalSession({ subjectId: "902", returnUrl: "https://example.com" })).rejects.toMatchObject({
+    name: "NoCustomerError",
+  })
+})
+```
+
+Run it with `bun test` and a database that has your migrations. Bun keeps a module mock for the test files that run after it in the same process.
+
+| Export | What it does |
+|--------|--------------|
+| `FakeStripe` | `client()` for `createBilling`, `addCatalog(config)`, `putCustomer`, `putSubscription`, `completeCheckoutSession`, `failNext` to make a request fail, and `requests` with everything that was sent |
+| `stripeEvent(type, object)` | a snapshot event about an object |
+| `signedWebhookRequest(event, { secret })` | the signed `Request` for your webhook route |
+| `testConfig`, `noFreePlanConfig` | small valid configs, with and without a free plan |
+
+The fake answers the requests the package makes, and 404 to any other. It shows what your app does with Stripe's answers. It does not prove what Stripe answers, so do step 14 as well.
+
+### Step 14. Try it in the sandbox
 
 1. Subscribe with card `4242 4242 4242 4242`. The success page redirects to the billing page, which shows the plan.
 2. Record usage above the allowance and run the usage job. The row in `billing_usage_report` becomes `sent`, and the meter in Stripe shows the units.
@@ -565,7 +642,7 @@ The table follows from the API calls the package makes. It has not been checked 
 - `createCheckoutSession` throws `AlreadySubscribedError` when the subject has a subscription that is not canceled, and expires the subject's other open Checkout Sessions, so a subject has one open session at a time.
 - `ensureCustomer` creates the Stripe customer with only its subject metadata, then applies `name` and `email` with an update.
 - It throws `UnpaidInvoiceError` when the customer has an open subscription invoice with an amount due. `err.url` is Stripe's payment page for it. Voiding the invoice in Stripe, or marking it uncollectible, lifts the refusal, so the customer can then subscribe without paying it.
-- `completeCheckout` throws when the session belongs to another subject, and returns null while the session is still open.
+- `completeCheckout` throws `CheckoutSessionMismatchError` when the session belongs to another subject or another app, and returns null while the session is still open.
 
 ## Plan changes
 
@@ -590,13 +667,29 @@ const { synced } = await billing.changePlan({ subjectId, plan: "team", unitsUsed
 
 ## Customer Portal
 
-The configuration `bootstrapCatalog` makes lets a customer change the payment method, read invoices and cancel at the end of the period. Plan changes and pausing are off: the portal cannot change a subscription that has a metered price, and a paused subscription has no plan. `createPortalSession` finds this configuration by its `context_kit_billing` metadata, whose value is the meter event name, and throws if `bootstrapCatalog` has not been run in that mode. Pass `configuration` to use another one.
+The configuration `bootstrapCatalog` makes lets a customer change the payment method, read invoices and cancel at the end of the period. Plan changes and pausing are off: the portal cannot change a subscription that has a metered price, and a paused subscription has no plan. `createPortalSession` finds this configuration by its `context_kit_billing` metadata, whose value is the config's `app`. It throws `CatalogError` if `bootstrapCatalog` has not been run in that mode, and `NoCustomerError` for a subject that never went through Checkout. Pass `configuration` to use another one.
 
 Stripe's Dashboard edits only the account's default portal configuration, so change this one in code: a run of `bootstrapCatalog` sets the features back and applies new `portal` texts. Leaving a text out does not clear one that was set before.
 
 ## Price changes
 
-Create the new price with `transfer_lookup_key: true` and `metadata.plan_key` set to the plan. New checkouts use it at once; existing subscribers keep their price until you migrate them. The plan key in metadata keeps old prices recognisable. Then put the new amount in the bootstrap script. `bootstrapCatalog` never changes a price. It throws when the amount or currency in the catalog differs from the price in Stripe, and when a price does not renew monthly.
+Create the new price with `transfer_lookup_key: true`, and in its metadata `plan_key` set to the plan and `context_kit_billing` set to your `app`. New checkouts use it at once; existing subscribers keep their price until you migrate them. The plan key in metadata keeps old prices recognisable. Then put the new amount in the bootstrap script. `bootstrapCatalog` never changes a price. It throws when the amount or currency in the catalog differs from the price in Stripe, and when a price does not renew monthly.
+
+## Several apps in one Stripe account
+
+Several apps can use one account, with this package or without it. Stripe sends every webhook destination the events of the whole account, so each app has to tell its own objects from the rest. The package does that with the config's `app`: it writes `context_kit_billing: <app>` to the metadata of every customer, Checkout Session, subscription, product, price and portal configuration it creates.
+
+- **Webhooks.** An event about an object without this app's value is answered 200, stored with `outcome = 'ignored'` in `billing_webhook_event`, and never retried. Nothing is asked of Stripe when the event itself carries the metadata. An object with this app's value whose subject is not known yet still answers 500, so Stripe retries it.
+- **`reconcile`, Checkout and plan changes** skip the subscriptions, customers and open sessions of other apps.
+- **Usage.** The identifier of a meter event starts with the app, because Stripe refuses a repeated identifier within an account and two apps can both have a run 42. Reports about other apps' meter events are ignored.
+- **The catalog.** Lookup keys and the meter event name have to be different for each app, so start them with a prefix of the app's own. `bootstrapCatalog` and Checkout throw `CatalogError` instead of using a price, product or meter of another app. A price without the metadata, such as one made by hand, is accepted.
+
+Two things to know:
+
+- **A subscription made by hand** in the Dashboard is ignored until its metadata has `context_kit_billing` set to your `app` and `subject_id` set to the subject.
+- **A subscription that is already stored** keeps following Stripe when someone removes the metadata, so its cancellation is not missed.
+
+Each app needs its own webhook destinations, its own restricted keys and its own database. The [account settings](#step-12-check-the-stripe-settings) are shared: the invoice grace period, the retry rules and the limit of one subscription per customer apply to every product in the account.
 
 ## Tax
 
@@ -625,6 +718,8 @@ With `fallbackPlan: null` there is no fallback plan. The answer is then `{ plan:
 if (ent.plan === null) return deny("Choose a plan to run reviews", ent.reason);
 ```
 
+Inside a transaction, pass it as the second argument, as `recordUsage` in the guide does: `billing.getEntitlement(id, tx)`. Without it the read takes a second connection from the pool while the transaction holds the first. When every connection is held that way, all of them wait for ever. `getBillingStatus` takes the same argument.
+
 **The billing page.** `getBillingStatus` returns the same answer in one flat object, with the dates the page shows. It also reads only the local tables:
 
 ```ts
@@ -632,6 +727,8 @@ const status = await billing.getBillingStatus(String(account.id));
 // { plan: "pro", includedUnits: 250, allowance: 250, paid: true, reason: "grace", status: "past_due", currentPeriodStart, currentPeriodEnd,
 //   cancelAt: null, inGracePeriod: true, graceEndsAt }
 ```
+
+`cancelAt` is set for every scheduled cancellation. Stripe describes one with `cancel_at`, `cancel_at_period_end` or both, depending on the [billing mode](https://docs.stripe.com/billing/subscriptions/billing-mode/compare) of the subscription. With `cancel_at_period_end` alone it is the end of the period.
 
 `plan` is null when no plan applies, and `status` is null when the subject never subscribed. For a canceled subscription, the period dates are those of its last period. Usage totals are not in it: they are in your own ledger.
 
@@ -671,6 +768,46 @@ The history names plans by their key in the config. Do not rename a key: time sp
 
 `allowance: "full"` in the config turns this off: every month then has the whole `includedUnits` of the current plan. A customer who joins on the last day of a month pays for one day and gets a month's units.
 
+## Database connections
+
+- **Webhooks, `reconcile` and the usage job** hold no connection while Stripe answers. Each uses one for a few short statements before and after the request. The renewals of the 1st at 00:00 UTC arrive together, and only take turns for those statements.
+- **`createCheckoutSession`, `changePlan` and the first `ensureCustomer` of a subject** each hold one connection while Stripe answers, normally about a second. They hold a lock on the subject, so that two clicks cannot start two subscriptions. A webhook about a subscription whose plan is being changed waits for that change, and holds a connection too.
+
+So size the pool for your own queries, plus the number of customers who go through Checkout or change plan in the same second. A pool of 10 is plenty for most apps. One connection is enough for the package to work: it never needs a second one while it holds the first.
+
+If more than ten syncs of the same subscription overlap, the last ones can stop with `SyncConflictError`. The webhook then answers 500, and Stripe sends the event again.
+
+## Errors in your logger
+
+`createBilling({ onError })` is called with the error and what it is about:
+
+```ts
+onError: (error, context) => logger.error({ err: error, ...context }, "billing"),
+// context: { source: "webhook", eventId, eventType } or { source: "usage", sourceId, subjectId }
+```
+
+| From | Called for |
+|------|------------|
+| The webhook handler | every event answered with 500: an error from Stripe or the database, `UnknownSubjectError`, or an event of the other mode. Also `SubjectMismatchError`, which is answered 200 because a retry cannot fix it |
+| The usage job | a row that could not be sent (Stripe's error), and `UsageNotBilledError` for one that ended as `failed`, `late` or `needs_review`, with `error.status` and `error.reason`. The handler calls it too, for rows Stripe reports as invalid later |
+
+It is not called for a request with a bad signature, since anyone can send one. It is not waited for, and an error it throws is dropped, so it cannot change a response. On a platform that stops the process after the response, use a logger that writes at once.
+
+**Typed errors.** Every error the package throws extends `BillingError`. Errors from Stripe and the database pass through as they are.
+
+| Error | Meaning |
+|-------|---------|
+| `AlreadySubscribedError`, `UnpaidInvoiceError`, `UnknownPlanError` | Checkout refused |
+| `PlanChangeError` | plan change refused, see [Plan changes](#plan-changes) |
+| `NoCustomerError` | no portal, because the subject never went through Checkout |
+| `CheckoutSessionMismatchError` | the session is another subject's or another app's |
+| `InvalidInputError` | an argument is not valid. `error.field` names it |
+| `CatalogError` | the catalog in Stripe does not fit the config, or `bootstrapCatalog` was not run |
+| `BillingConfigError` | the config or an option is not valid |
+| `DuplicateCustomersError` | several Stripe customers carry the subject |
+| `SyncConflictError` | too many syncs of one subscription at once |
+| `ReconcileError`, `UsageReportingBlockedError` | thrown at the end of a scheduled job, with a summary |
+
 ## Usage reporting
 
 `reportPendingUsage` returns `{ sent, retry, failed, late, needsReview, blocked }`. It throws `UsageReportingBlockedError` when something no single row can fix stops reporting: a rejected key (401), a key without the meter-event permission (403), a missing or archived meter, a Stripe error the package does not recognise, or a subscription that does not renew monthly. Those rows stay pending, with the reason in `last_error`, and go out on the first run after the cause is fixed. `err.reason` and `err.summary` say what happened.
@@ -680,7 +817,7 @@ The history names plans by their key in the config. Do not rename a key: time sp
 ### How each row is reported once
 
 - `source_id` is the primary key, so a repeated usage record is a no-op (`duplicate`), and a changed one is refused (`conflict`).
-- The meter event carries the source id as its `identifier`. A retry after a lost response is dropped by Stripe, which deduplicates identifiers for at least 24 hours. Each attempt uses a fresh idempotency key, because Stripe replays a key's saved result, including a 500.
+- The meter event carries `<app>:<source id>` as its `identifier`. Stripe allows 100 characters, so for a longer one it is `<app>.<SHA-256 of the source id>`. The row keeps the full source id, and its `identifier` column has what Stripe got. A retry after a lost response is dropped by Stripe, which deduplicates identifiers for at least 24 hours. Each attempt uses a fresh idempotency key, because Stripe replays a key's saved result, including a 500.
 - Rows are claimed with a five-minute lease in one short statement (`FOR UPDATE SKIP LOCKED` inside an UPDATE), so concurrent reporters take disjoint rows. Stripe is called outside any transaction: no connection or row lock is held while Stripe answers. One send takes at most about 95 seconds (30-second timeout, 2 retries with backoff), well inside the lease. A reporter that loses its lease cannot overwrite the new holder's result.
 - If Stripe already holds the identifier (an earlier attempt reached Stripe and its response was lost), Stripe refuses the resend. The reporter recognises that refusal and marks the row `sent`. Stripe documents it for v2 as `400 duplicate_meter_event`; on v1 it was observed in test mode as an `invalid_request_error` with the message "An event already exists with identifier <id>.", which only counts when it names the identifier that was sent. The live suite asserts this against Stripe.
 - An error the package does not recognise leaves its row pending and does not stop the other rows. A bad key, a missing permission or a missing meter stops the run, since every row would fail.
@@ -716,7 +853,7 @@ A 200 from Stripe does not mean the event was billed. Stripe validates meter eve
 
 ## Repair
 
-`billing.reconcile()` re-fetches every stored customer's subscriptions with the list API and replaces the rows. `reconcile({ repairCustomers: true })` also restores missing `billing_customer` rows from the customers' `metadata.subject_id`. It counts subjects that have several tagged customers (`duplicateSubjects`) and picks the one with a live subscription, else the oldest. When the stored customer has no live subscription, or was deleted in Stripe, and one other customer of the subject has one, the mapping moves there. Run it on a schedule or whenever the tables look wrong.
+`billing.reconcile()` re-fetches every stored customer's subscriptions with the list API and replaces the rows. `reconcile({ repairCustomers: true })` also restores missing `billing_customer` rows from the `metadata.subject_id` of this app's customers. It counts subjects that have several tagged customers (`duplicateSubjects`) and picks the one with a live subscription, else the oldest. When the stored customer has no live subscription, or was deleted in Stripe, and one other customer of the subject has one, the mapping moves there. Run it on a schedule or whenever the tables look wrong.
 
 ### Pruning `billing_webhook_event`
 
@@ -734,13 +871,13 @@ Keep at least Stripe's live-mode retry window of three days. A row deleted insid
 bun --filter @context-kit/billing test        # offline: fake Stripe + PGlite
 ```
 
-- **Offline.** A stateful fake of the Stripe API, reached through stripe-node's own HTTP client, serves objects built from Stripe's published fixtures (`src/__tests__/fixtures/stripe/SOURCE.md`). Webhooks are signed with stripe-node's test signer. Tables live in PGlite.
+- **Offline.** A stateful fake of the Stripe API, reached through stripe-node's own HTTP client, serves objects built from Stripe's published fixtures (`src/testing/fixtures/SOURCE.md`). Webhooks are signed with stripe-node's test signer. Tables live in PGlite.
 - **stripe-mock.** `src/__tests__/stripe-mock.test.ts` sends the package's real request parameters to Stripe's official mock, which rejects anything that does not match Stripe's OpenAPI spec. Run `docker run --rm -p 12111:12111 stripe/stripe-mock` and set `STRIPE_MOCK_URL=http://localhost:12111`. CI runs it with `REQUIRE_STRIPE_MOCK=1`.
 - **Postgres.** `src/__tests__/postgres.test.ts` checks concurrent reporters and concurrent webhook deliveries on a real server. The suite drops and recreates the `billing_*` tables in whatever database `BILLING_TEST_DATABASE_URL` names, so point it only at a disposable database. Nothing else in that database is touched: the schema push is limited to `billing_*` tables. It ignores `DATABASE_URL`. It runs only when both variables are set: `BILLING_TEST_DATABASE_URL` (a `postgres://` or `postgresql://` URL) and `BILLING_TEST_ALLOW_DROP=1` (the explicit opt-in to the drop). Without both it skips and the warning names what is missing. CI sets both and `REQUIRE_POSTGRES=1`, which makes a missing variable fail the job without printing the URL.
 
 ### Live Stripe tests
 
-`src/__live__/stripe-live.test.ts` runs against a real Stripe sandbox through `bun run test:live` when `STRIPE_TEST_SECRET_KEY` is set, and prints a warning and skips otherwise. A plain `bun test` never calls Stripe, even with the key in your shell. It refuses live-mode keys. It covers catalog bootstrap, Checkout Session creation, a subscription lifecycle on a test clock, a metered event on the upcoming invoice, a failed renewal and the grace rule, and webhook delivery through `stripe listen` (skipped when the Stripe CLI is not installed).
+`src/__live__/stripe-live.test.ts` runs against a real Stripe sandbox through `bun run test:live` when `STRIPE_TEST_SECRET_KEY` is set, and prints a warning and skips otherwise. A plain `bun test` never calls Stripe, even with the key in your shell. It refuses live-mode keys. It covers catalog bootstrap, Checkout Session creation, a subscription lifecycle on a test clock, a cancellation at the end of the period in both billing modes, a metered event on the upcoming invoice, a failed renewal and the grace rule, and webhook delivery through `stripe listen` (skipped when the Stripe CLI is not installed).
 
 ```bash
 STRIPE_TEST_SECRET_KEY=rk_test_... bun --filter @context-kit/billing test:live

@@ -1,27 +1,19 @@
 import Stripe from "stripe";
-import { createStripeClient } from "../../stripe-client";
-import customerFixture from "../fixtures/stripe/customer.json";
-import subscriptionFixture from "../fixtures/stripe/subscription.json";
-import priceFixture from "../fixtures/stripe/price.json";
-import productFixture from "../fixtures/stripe/product.json";
-import invoiceFixture from "../fixtures/stripe/invoice.json";
-import invoiceItemFixture from "../fixtures/stripe/invoiceitem.json";
-import checkoutSessionFixture from "../fixtures/stripe/checkout.session.json";
-import portalConfigurationFixture from "../fixtures/stripe/billing_portal.configuration.json";
-import portalSessionFixture from "../fixtures/stripe/billing_portal.session.json";
-import meterFixture from "../fixtures/stripe/billing.meter.json";
-import meterEventFixture from "../fixtures/stripe/billing.meter_event.json";
+import { APP_KEY } from "../ownership.js";
+import { createStripeClient } from "../stripe-client.js";
+import type { BillingConfig } from "../types.js";
+import customerFixture from "./fixtures/customer.json";
+import subscriptionFixture from "./fixtures/subscription.json";
+import priceFixture from "./fixtures/price.json";
+import productFixture from "./fixtures/product.json";
+import invoiceFixture from "./fixtures/invoice.json";
+import invoiceItemFixture from "./fixtures/invoiceitem.json";
+import checkoutSessionFixture from "./fixtures/checkout.session.json";
+import portalConfigurationFixture from "./fixtures/billing_portal.configuration.json";
+import portalSessionFixture from "./fixtures/billing_portal.session.json";
+import meterFixture from "./fixtures/billing.meter.json";
+import meterEventFixture from "./fixtures/billing.meter_event.json";
 
-/**
- * An in-memory stand-in for the Stripe API, reached through stripe-node's own
- * fetch HTTP client so the real SDK builds every request. Objects start from
- * Stripe's published fixtures (see fixtures/stripe/SOURCE.md) with only the
- * fields a test needs overridden.
- *
- * It keeps state, unlike stripe-mock, so a test can create a customer, put a
- * subscription on it and read it back. Request shapes are checked against
- * Stripe's OpenAPI spec separately, in stripe-mock.test.ts.
- */
 
 type Json = Record<string, unknown>;
 
@@ -63,12 +55,16 @@ export interface SubscriptionSpec {
   customer: string;
   status: Stripe.Subscription.Status;
   priceIds: string[];
+  /** The app its metadata names. Default: the fake's `app`. Null leaves it out, as for a subscription made by hand. */
+  app?: string | null;
   periodStart?: number;
   periodEnd?: number;
   metadata?: Record<string, string>;
   /** Quantity of the licensed items. Default 1. */
   quantity?: number;
   cancelAt?: number | null;
+  /** Stripe's `cancel_at_period_end`. Set `cancelAt` as well for what Stripe documents for classic billing mode. */
+  cancelAtPeriodEnd?: boolean;
   trialEnd?: number | null;
   /** Finalization time of the latest invoice, for past_due subscriptions. Also stored as an open invoice. */
   latestInvoiceFinalizedAt?: number | null;
@@ -92,6 +88,18 @@ export interface SubscriptionSpec {
 let counter = 0;
 const nextId = (prefix: string) => `${prefix}_fake${(++counter).toString().padStart(6, "0")}`;
 
+/**
+ * An in-memory stand-in for the Stripe API, reached through stripe-node's own
+ * fetch HTTP client so the real SDK builds every request. Objects start from
+ * Stripe's published fixtures (see fixtures/SOURCE.md) with only the
+ * fields a test needs overridden.
+ *
+ * It keeps state, unlike stripe-mock, so a test can create a customer, put a
+ * subscription on it and read it back. It answers the requests this package
+ * makes, and 404 "no route" to any other. It shows how your app behaves, not how
+ * Stripe does: request shapes are checked against Stripe's OpenAPI spec
+ * separately, in the package's own stripe-mock.test.ts.
+ */
 export class FakeStripe {
   readonly requests: RecordedRequest[] = [];
   readonly customers = new Map<string, Json>();
@@ -113,6 +121,8 @@ export class FakeStripe {
   afterHandling: ((r: RecordedRequest) => Promise<void>) | undefined;
   /** How many lines a preview invoice embeds; the rest are only on its lines URL. */
   previewLinesEmbedded = 10;
+  /** Written to the metadata of what `put*` and `addCatalog` make, as the package does. Use your config's `app`. */
+  readonly app: string;
   private readonly previewLines = new Map<string, Json[]>();
   /** Stripe's clock, in unix seconds. Prorations are computed at this time. */
   now = 1_768_435_200; // 2026-01-15T00:00:00Z
@@ -128,6 +138,35 @@ export class FakeStripe {
     /** The client sees a dropped connection (no HTTP status) instead of a response. */
     network?: boolean;
   }[] = [];
+
+  constructor(options: { app?: string } = {}) {
+    this.app = options.app ?? "test";
+  }
+
+  private tagged(metadata: Record<string, string> = {}, app: string | null = this.app): Record<string, string> {
+    return app === null || APP_KEY in metadata ? metadata : { ...metadata, [APP_KEY]: app };
+  }
+
+  /**
+   * Adds what `bootstrapCatalog` would have made for a config: the meter, a price
+   * for each paid plan, the overage price and the portal configuration. Returns
+   * the price id of each paid plan by its key, plus `overage`. Amounts are in cents.
+   */
+  addCatalog<Plan extends string>(config: BillingConfig<Plan>, unitAmounts: Partial<Record<Plan | "overage", number>> = {}): Record<Plan | "overage", string> {
+    const metadata = { [APP_KEY]: config.app };
+    this.meters.set("mtr_fake", { ...(clone(meterFixture) as Json), id: "mtr_fake", event_name: config.overage.meterEventName, status: "active" });
+    this.putPortalConfiguration(nextId("bpc"), metadata);
+    const prices = {} as Record<Plan | "overage", string>;
+    for (const plan of Object.keys(config.plans) as Plan[]) {
+      const { priceLookupKey } = config.plans[plan];
+      if (!priceLookupKey) continue;
+      const price = this.addPrice({ lookupKey: priceLookupKey, metadata: { ...metadata, plan_key: plan }, unitAmount: unitAmounts[plan] });
+      prices[plan] = String(price.id);
+    }
+    const overage = this.addPrice({ lookupKey: config.overage.priceLookupKey, usageType: "metered", metadata, unitAmount: unitAmounts.overage ?? 10 });
+    prices.overage = String(overage.id);
+    return prices;
+  }
 
   /**
    * How a repeated meter event identifier is refused.
@@ -203,7 +242,7 @@ export class FakeStripe {
     id?: string;
     lookupKey: string | null;
     usageType?: "licensed" | "metered";
-    unitAmount?: number;
+    unitAmount?: number | undefined;
     metadata?: Record<string, string>;
     product?: string;
   }): Json {
@@ -230,6 +269,7 @@ export class FakeStripe {
 
   putSubscription(spec: SubscriptionSpec): Json {
     const sub = clone(subscriptionFixture) as Json;
+    const metadata = this.tagged(spec.metadata, spec.app);
     const periodStart = spec.periodStart ?? 1_767_225_600; // 2026-01-01T00:00:00Z
     const periodEnd = spec.periodEnd ?? 1_769_904_000; // 2026-02-01T00:00:00Z
     const items = spec.priceIds.map((priceId, i) => {
@@ -258,7 +298,7 @@ export class FakeStripe {
         parent: {
           type: "subscription_details",
           quote_details: null,
-          subscription_details: { metadata: null, subscription: spec.id },
+          subscription_details: { metadata, subscription: spec.id },
         },
       });
       return inv;
@@ -288,8 +328,9 @@ export class FakeStripe {
       id: spec.id,
       customer: spec.customer,
       status: spec.status,
-      metadata: spec.metadata ?? {},
+      metadata,
       cancel_at: spec.cancelAt ?? null,
+      cancel_at_period_end: spec.cancelAtPeriodEnd ?? false,
       trial_end: spec.trialEnd ?? null,
       start_date: spec.startDate ?? periodStart,
       ended_at: spec.endedAt ?? null,
@@ -322,7 +363,11 @@ export class FakeStripe {
     this.customers.set(id, { id, object: "customer", deleted: true });
   }
 
-  putCustomer(id: string, metadata: Record<string, string> = {}): Json {
+  putCustomer(id: string, metadata: Record<string, string> = {}, options: { app?: string | null } = {}): Json {
+    return this.storeCustomer(id, this.tagged(metadata, options.app));
+  }
+
+  private storeCustomer(id: string, metadata: Record<string, string>): Json {
     const customer = clone(customerFixture) as Json;
     Object.assign(customer, { id, metadata, livemode: false, created: Math.floor(Date.now() / 1000) });
     this.customers.set(id, customer);
@@ -427,7 +472,7 @@ export class FakeStripe {
     }
     if (method === "POST" && path === "/v1/customers") {
       const id = nextId("cus");
-      return [200, this.putCustomer(id, (params.metadata as Record<string, string>) ?? {})];
+      return [200, this.storeCustomer(id, (params.metadata as Record<string, string>) ?? {})];
     }
     if (method === "GET" && path !== "/v1/customers/search" && (m = path.match(/^\/v1\/customers\/([^/]+)$/))) {
       const c = this.customers.get(m[1]!);
@@ -464,9 +509,13 @@ export class FakeStripe {
       return cs ? [200, cs] : notFound("checkout.session", m[1]!);
     }
     if (method === "GET" && path === "/v1/customers/search") {
-      const match = String(params.query ?? "").match(/^metadata\['([^']+)'\]:'((?:[^'\\]|\\.)*)'$/);
-      if (!match) return [400, { error: { type: "invalid_request_error", message: `fake stripe: unsupported search query ${params.query}` } }];
-      const data = [...this.customers.values()].filter((c) => (c.metadata as Json)[match[1]!] === match[2]!.replace(/\\(.)/g, "$1"));
+      const query = String(params.query ?? "");
+      const clause = /metadata\['([^']+)'\]:'((?:[^'\\]|\\.)*)'/g;
+      const wanted = [...query.matchAll(clause)].map((c) => [c[1]!, c[2]!.replace(/\\(.)/g, "$1")] as const);
+      if (wanted.length === 0 || query.replace(clause, "x") !== wanted.map(() => "x").join(" AND ")) {
+        return [400, { error: { type: "invalid_request_error", message: `fake stripe: unsupported search query ${query}` } }];
+      }
+      const data = [...this.customers.values()].filter((c) => wanted.every(([key, value]) => (c.metadata as Json | undefined)?.[key] === value));
       // Search pages with opaque `page` tokens (here, the numeric offset).
       const limit = pageLimit(params);
       const start = params.page ? Number(params.page) : 0;
@@ -601,9 +650,15 @@ export class FakeStripe {
     }
     if (method === "GET" && path === "/v1/prices") {
       const keys = (params.lookup_keys as string[] | undefined) ?? [];
-      const data = [...this.prices.values()].filter(
-        (p) => keys.length === 0 || keys.includes(String(p.lookup_key))
-      );
+      const meter = (params.recurring as Json | undefined)?.meter;
+      const expand = ((params.expand as string[] | undefined) ?? []).includes("data.product");
+      const data = [...this.prices.values()]
+        .filter((p) => keys.length === 0 || keys.includes(String(p.lookup_key)))
+        .filter((p) => meter === undefined || (p.recurring as Json | null)?.meter === meter)
+        .map((p) => {
+          const product = expand && this.products.get(String(p.product));
+          return product ? { ...clone(p), product: clone(product) } : p;
+        });
       return [200, paginate(data.filter((p) => p.active !== false), params, path)];
     }
     if (method === "POST" && path === "/v1/products") {

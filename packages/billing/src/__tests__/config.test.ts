@@ -1,6 +1,6 @@
 import { describe, test, expect } from "bun:test";
 import { validateConfig } from "../config";
-import { noFreePlanConfig, testConfig } from "./helpers/config";
+import { noFreePlanConfig, testConfig } from "../testing/config";
 
 describe("validateConfig", () => {
   test("accepts the OKtoMerge-shaped config", () => {

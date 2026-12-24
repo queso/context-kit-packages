@@ -6,7 +6,7 @@ import { buildMeterEventParams } from "../usage";
 import { buildPlanChangeParams, buildPlanPreviewParams } from "../plan-change";
 import { buildPortalParams } from "../portal";
 import { bootstrapCatalog } from "../bootstrap";
-import { testConfig } from "./helpers/config";
+import { testConfig } from "../testing/config";
 
 /**
  * Sends the package's real request parameters to stripe-mock, Stripe's official
@@ -107,7 +107,7 @@ describe.skipIf(!enabled)("request shapes accepted by stripe-mock (Stripe's Open
 
   test("meter event", async () => {
     const params = buildMeterEventParams(
-      { eventName: "test_credits", sourceId: "run_1", occurredAt: new Date(), value: 3 },
+      { eventName: "test_credits", identifier: "test:run_1", occurredAt: new Date(), value: 3 },
       "cus_123"
     );
     const event = await client().billing.meterEvents.create(params, { idempotencyKey: "context-kit-billing:meter:run_1" });
@@ -126,9 +126,10 @@ describe.skipIf(!enabled)("request shapes accepted by stripe-mock (Stripe's Open
     expect((await client().invoices.list({ subscription: "sub_123", status: "paid", limit: 1 })).object).toBe("list");
   });
 
-  test("price lookup by lookup key", async () => {
-    const list = await client().prices.list({ lookup_keys: ["test_pro_monthly"], active: true, limit: 10 });
+  test("price lookup by lookup key, with its product, and by meter", async () => {
+    const list = await client().prices.list({ lookup_keys: ["test_pro_monthly"], active: true, limit: 10, expand: ["data.product"] });
     expect(list.object).toBe("list");
+    expect((await client().prices.list({ recurring: { meter: "mtr_123" }, limit: 100 })).object).toBe("list");
   });
 
   test("bootstrap: meter, products, licensed and metered prices", async () => {

@@ -2,8 +2,8 @@ import { describe, test, expect, beforeEach } from "bun:test";
 import { getBillingStatus } from "../status";
 import { billingSubscription } from "../schema/postgres";
 import { createTestDb } from "./helpers/db";
-import { FakeStripe } from "./helpers/fake-stripe";
-import { noFreePlanConfig, testConfig } from "./helpers/config";
+import { FakeStripe } from "../testing/fake-stripe";
+import { noFreePlanConfig, testConfig } from "../testing/config";
 import type { BillingContext } from "../types";
 
 const NOW = new Date("2026-01-20T00:00:00Z");

@@ -3,6 +3,8 @@ import { and, eq, isNotNull } from "drizzle-orm";
 import type Stripe from "stripe";
 import { createStripeClient } from "../stripe-client";
 import { bootstrapCatalog, type Catalog } from "../bootstrap";
+import { tag } from "../ownership";
+import { getBillingStatus } from "../status";
 import { createCheckoutSession } from "../checkout";
 import { ensureCustomer } from "../customers";
 import { createPortalSession } from "../portal";
@@ -21,7 +23,8 @@ import type { BillingConfig, BillingContext } from "../types";
  * skipped, with a warning, otherwise. A live-mode key is refused outright.
  *
  * Covered: catalog bootstrap, Checkout Session creation, a subscription
- * lifecycle on a test clock, a metered event reaching the upcoming invoice, a
+ * lifecycle on a test clock, a cancellation at the end of the period in both
+ * billing modes, a metered event reaching the upcoming invoice, a
  * failed renewal payment and the grace rule, and webhook delivery through the
  * Stripe CLI (skipped separately when the `stripe` binary is not installed).
  *
@@ -60,6 +63,7 @@ if (!requested) {
 }
 
 const config: BillingConfig = {
+  app: "ckb_live",
   plans: {
     free: { includedUnits: 50 },
     pro: { includedUnits: 250, priceLookupKey: "ckb_live_pro_monthly" },
@@ -128,7 +132,7 @@ async function advanceClock(clockId: string, to: number) {
 async function customerWithCard(ctx: BillingContext, opts: { testClock?: string } = {}) {
   const subjectId = `live-${runId}-${Math.random().toString(36).slice(2, 8)}`;
   const customer = await stripe().customers.create({
-    metadata: { subject_id: subjectId },
+    metadata: { subject_id: subjectId, ...tag(config) },
     ...(opts.testClock ? { test_clock: opts.testClock } : {}),
   });
   if (!opts.testClock) cleanups.push(() => stripe().customers.del(customer.id));
@@ -138,11 +142,18 @@ async function customerWithCard(ctx: BillingContext, opts: { testClock?: string 
   return { subjectId, customerId: customer.id };
 }
 
-async function subscribe(customerId: string, subjectId: string, prices: Record<string, string>, plan = "pro") {
+async function subscribe(
+  customerId: string,
+  subjectId: string,
+  prices: Record<string, string>,
+  plan = "pro",
+  extra: Partial<Stripe.SubscriptionCreateParams> = {}
+) {
   return stripe().subscriptions.create({
     customer: customerId,
     items: [{ price: prices[plan]! }, { price: prices.overage! }],
-    metadata: { subject_id: subjectId },
+    metadata: { subject_id: subjectId, ...tag(config) },
+    ...extra,
   });
 }
 
@@ -222,6 +233,32 @@ describe.skipIf(!enabled)("live Stripe sandbox", () => {
     expect(await getEntitlement(ctx, subjectId)).toMatchObject({ plan: "free", paid: false, reason: "inactive" });
   }, LONG);
 
+  // The portal cancels at the end of the period. Which of cancel_at and
+  // cancel_at_period_end Stripe then fills depends on the billing mode.
+  for (const mode of ["classic", "flexible"] as const) {
+    test(`a cancellation at the end of the period shows its date in ${mode} billing mode`, async () => {
+      const p = await prices();
+      const ctx = await context();
+      const { subjectId, customerId } = await customerWithCard(ctx);
+      const sub = await subscribe(customerId, subjectId, p, "pro", { billing_mode: { type: mode } });
+      cleanups.push(() => stripe().subscriptions.cancel(sub.id));
+      await syncSubscription(ctx, sub.id);
+      const before = (await getBillingStatus(ctx, subjectId))!;
+      expect(before.cancelAt).toBeNull();
+
+      const ending = await stripe().subscriptions.update(sub.id, { cancel_at_period_end: true });
+      console.warn(`[billing] ${mode}: cancel_at_period_end=${ending.cancel_at_period_end} cancel_at=${ending.cancel_at}`);
+      await syncSubscription(ctx, sub.id);
+      const after = (await getBillingStatus(ctx, subjectId))!;
+      expect(after.cancelAt?.getTime()).toBe(before.currentPeriodEnd!.getTime());
+      expect(after.plan).toBe("pro");
+
+      await stripe().subscriptions.update(sub.id, { cancel_at_period_end: false });
+      await syncSubscription(ctx, sub.id);
+      expect((await getBillingStatus(ctx, subjectId))!.cancelAt).toBeNull();
+    }, LONG);
+  }
+
   test("a plan change bills what its preview said, and leaves the metered item and the anchor alone", async () => {
     const p = await prices();
     const ctx = await context();
@@ -266,7 +303,8 @@ describe.skipIf(!enabled)("live Stripe sandbox", () => {
     // Stripe gets the event directly first, as if an earlier reporter attempt
     // reached Stripe and its response was lost. The reporter then sends the same
     // identifier under a new idempotency key.
-    const identifier = `run_${runId}_1`;
+    const sourceId = `run_${runId}_1`;
+    const identifier = `${config.app}:${sourceId}`;
     await stripe().billing.meterEvents.create(
       { event_name: config.overage.meterEventName, identifier, payload: { stripe_customer_id: customerId, value: "7" } },
       { idempotencyKey: `ckb-live-first-${identifier}` }
@@ -288,7 +326,7 @@ describe.skipIf(!enabled)("live Stripe sandbox", () => {
       console.warn("[billing] Stripe accepted a repeated identifier with 200 (dropped as a duplicate)");
     }
 
-    expect(await enqueueUsage(ctx, { sourceId: identifier, subjectId, value: 7, occurredAt: new Date() })).toBe("enqueued");
+    expect(await enqueueUsage(ctx, { sourceId, subjectId, value: 7, occurredAt: new Date() })).toBe("enqueued");
     expect((await reportPendingUsage(ctx)).sent).toBe(1);
 
     const quantity = await poll(

@@ -1,5 +1,6 @@
 import type { PgDatabase, PgQueryResultHKT } from "drizzle-orm/pg-core";
 import type Stripe from "stripe";
+import type { BillingErrorContext } from "./on-error.js";
 
 /**
  * Any Drizzle Postgres database: postgres-js, node-postgres, PGlite, Neon.
@@ -18,15 +19,24 @@ export interface PlanDefinition {
   priceLookupKey?: string;
 }
 
-export interface BillingConfig {
+/** `Plan` is the union of the plan keys, which `createBilling` reads from `plans`. */
+export interface BillingConfig<Plan extends string = string> {
+  /**
+   * A short name for this app: 1 to 32 lowercase letters, digits, `-` or `_`.
+   * Every Stripe object the package creates carries it in its metadata, as
+   * `context_kit_billing`. Objects without it, or with another app's name, are
+   * ignored, so several apps can share one Stripe account. Do not change it once
+   * customers exist: the package would no longer recognise their objects.
+   */
+  app: string;
   /** Every plan the app offers, keyed by the app's own plan key. */
-  plans: Record<string, PlanDefinition>;
+  plans: Record<Plan, PlanDefinition>;
   /**
    * The plan a subject is on without a qualifying subscription: a key of `plans`
    * for an app with a free tier, or `null` for an app without one. With `null`,
    * such a subject has no plan and no included units.
    */
-  fallbackPlan: string | null;
+  fallbackPlan: NoInfer<Plan> | null;
   overage: {
     /** Lookup key of the metered per-unit price that bills usage above the allowance. */
     priceLookupKey: string;
@@ -61,6 +71,8 @@ export interface BillingContext {
   config: BillingConfig;
   /** The mode of the Stripe key, when known. Webhook events of the other mode are refused. */
   livemode?: boolean;
+  /** Called with every failure, for the app's logger. See `CreateBillingOptions`. */
+  onError?: (error: unknown, context: BillingErrorContext) => unknown;
   /** Injected clock for tests. Defaults to `() => new Date()`. */
   now?: () => Date;
 }

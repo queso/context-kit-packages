@@ -5,8 +5,8 @@ import { getEntitlement } from "../entitlement";
 import { syncSubscription } from "../subscriptions";
 import { billingCustomer, billingSubscription } from "../schema/postgres";
 import { createTestDb } from "./helpers/db";
-import { FakeStripe, type SubscriptionSpec } from "./helpers/fake-stripe";
-import { testConfig } from "./helpers/config";
+import { FakeStripe, type SubscriptionSpec } from "../testing/fake-stripe";
+import { testConfig } from "../testing/config";
 import type { BillingContext } from "../types";
 
 // 2026-01-16T12:00:00Z is exactly half of January's 31 days, so prorations are half a month.

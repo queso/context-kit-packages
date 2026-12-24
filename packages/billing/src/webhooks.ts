@@ -2,9 +2,12 @@ import { eq, sql } from "drizzle-orm";
 import type Stripe from "stripe";
 import { recordSessionCustomer } from "./checkout.js";
 import { applyMeterErrors, isMeterErrorNotification } from "./meter-errors.js";
+import { BillingConfigError, BillingError, SubjectMismatchError, UnknownSubjectError, UsageNotBilledError } from "./errors.js";
+import { notify } from "./on-error.js";
+import { isOurs } from "./ownership.js";
 import { billingWebhookEvent } from "./schema/postgres.js";
 import { redact } from "./redact.js";
-import { syncSubscription, type SyncResult } from "./subscriptions.js";
+import { isOtherAppsEvent, syncSubscription, type SyncResult } from "./subscriptions.js";
 import type { BillingContext } from "./types.js";
 
 export interface WebhookHandlerOptions {
@@ -53,20 +56,27 @@ function objectId(event: Stripe.Event): string | null {
   return typeof obj.id === "string" ? obj.id : null;
 }
 
+/** Syncs the subscription an event is about, unless the event says it is another app's. */
+async function syncFromEvent(ctx: BillingContext, subscriptionId: string, metadata: Stripe.Metadata | null | undefined): Promise<SyncResult> {
+  if (await isOtherAppsEvent(ctx, subscriptionId, metadata)) return { outcome: "other_app", subscriptionId };
+  return syncSubscription(ctx, subscriptionId);
+}
+
 /**
  * Handles one verified event. Never applies the payload: it only learns which
  * object changed and re-fetches it, so delivery order does not matter and a
- * second run writes the same rows.
+ * second run writes the same rows. From the payload's metadata it learns
+ * whether the object is this app's at all.
  */
 async function handleEvent(ctx: BillingContext, event: Stripe.Event): Promise<SyncResult | null> {
   if (SUBSCRIPTION_EVENTS.has(event.type)) {
     const id = objectId(event);
-    return id ? syncSubscription(ctx, id) : null;
+    return id ? syncFromEvent(ctx, id, (event.data.object as Stripe.Subscription).metadata) : null;
   }
 
   if (CHECKOUT_EVENTS.has(event.type)) {
     const session = event.data.object as Stripe.Checkout.Session;
-    if (session.mode !== "subscription") return null;
+    if (session.mode !== "subscription" || !isOurs(ctx.config, session.metadata)) return null;
     const subscriptionId = idOf(session.subscription);
     if (session.client_reference_id) {
       // The app passed its subject as client_reference_id. Normally the
@@ -83,8 +93,9 @@ async function handleEvent(ctx: BillingContext, event: Stripe.Event): Promise<Sy
     // `parent.subscription_details.subscription` (stripe-node type
     // `Invoice.Parent.SubscriptionDetails`), so there is no fallback to add.
     const invoice = event.data.object as Stripe.Invoice;
-    const subscriptionId = idOf(invoice.parent?.subscription_details?.subscription);
-    return subscriptionId ? syncSubscription(ctx, subscriptionId) : null;
+    const details = invoice.parent?.subscription_details;
+    const subscriptionId = idOf(details?.subscription);
+    return subscriptionId ? syncFromEvent(ctx, subscriptionId, details?.metadata) : null;
   }
 
   return null;
@@ -99,8 +110,8 @@ async function handleEvent(ctx: BillingContext, event: Stripe.Event): Promise<Sy
  * Two concurrent deliveries of one event can both see processed_at as null and
  * both be handled. That is accepted: a failed event must stay retryable
  * (processed_at stays null), and the handlers are idempotent. syncSubscription
- * runs under an advisory lock and rewrites the same rows, and applyMeterErrors
- * sets the same status and reason.
+ * ends with the same rows however often it runs, and applyMeterErrors sets the
+ * same status and reason.
  */
 async function recordDelivery(
   ctx: BillingContext,
@@ -114,10 +125,10 @@ async function recordDelivery(
   return stored?.processedAt != null;
 }
 
-async function markProcessed(ctx: BillingContext, eventId: string, note: string | null): Promise<void> {
+async function markProcessed(ctx: BillingContext, eventId: string, outcome: "processed" | "ignored" | "subject_mismatch", note: string | null): Promise<void> {
   await ctx.db
     .update(billingWebhookEvent)
-    .set({ processedAt: ctx.now?.() ?? new Date(), lastError: note })
+    .set({ processedAt: ctx.now?.() ?? new Date(), outcome, lastError: note })
     .where(eq(billingWebhookEvent.stripeEventId, eventId));
 }
 
@@ -140,7 +151,7 @@ export async function processEvent(ctx: BillingContext, event: Stripe.Event): Pr
   const recognized = SUBSCRIPTION_EVENTS.has(event.type) || CHECKOUT_EVENTS.has(event.type) || INVOICE_EVENTS.has(event.type);
   if (recognized && !objectId(event)) {
     // A retry cannot add the missing id, so mark it processed and record why.
-    await markProcessed(ctx, event.id, "missing_object_id");
+    await markProcessed(ctx, event.id, "ignored", "missing_object_id");
     return "ignored";
   }
 
@@ -151,7 +162,7 @@ export async function processEvent(ctx: BillingContext, event: Stripe.Event): Pr
     if (isResourceMissing(err)) {
       // The object is gone (a deleted test clock takes its customers and
       // subscriptions with it). Retrying cannot succeed, so record and acknowledge.
-      await markProcessed(ctx, event.id, "resource_missing");
+      await markProcessed(ctx, event.id, "ignored", "resource_missing");
       return "ignored";
     }
     await recordFailure(ctx, event.id, err);
@@ -167,10 +178,10 @@ export async function processEvent(ctx: BillingContext, event: Stripe.Event): Pr
   }
 
   const mismatch = result?.outcome === "subject_mismatch";
-  await markProcessed(ctx, event.id, mismatch ? "subject_mismatch" : null);
-
-  if (mismatch) return "subject_mismatch";
-  return result ? "processed" : "ignored";
+  // Another app's object is not an error, so it leaves no note.
+  const outcome = mismatch ? "subject_mismatch" : result?.outcome === "synced" ? "processed" : "ignored";
+  await markProcessed(ctx, event.id, outcome, mismatch ? "subject_mismatch" : null);
+  return outcome;
 }
 
 /**
@@ -187,25 +198,44 @@ export async function processEventNotification(
   const related = (notification as { related_object?: { id?: string } | null }).related_object?.id ?? null;
   if (await recordDelivery(ctx, { id, type, objectId: related })) return "duplicate";
   if (!isMeterErrorNotification(notification)) {
-    await markProcessed(ctx, id, null);
+    await markProcessed(ctx, id, "ignored", null);
     return "ignored";
   }
 
   try {
     const event = await notification.fetchEvent();
-    await ctx.db.transaction(async (tx) => {
-      await markProcessed({ ...ctx, db: tx }, id, await applyMeterErrors(tx, event.data));
+    const { ours, failed } = await ctx.db.transaction(async (tx) => {
+      const applied = await applyMeterErrors(tx, ctx.config.app, event.data);
+      await markProcessed({ ...ctx, db: tx }, id, applied.ours ? "processed" : "ignored", applied.note);
+      return applied;
     });
-    return "processed";
+    for (const { sourceId, subjectId, reason } of failed) {
+      notify(ctx, new UsageNotBilledError("failed", reason), { source: "usage", sourceId, subjectId });
+    }
+    return ours ? "processed" : "ignored";
   } catch (err) {
     if ((err as { statusCode?: number }).statusCode === 404) {
       // Stripe keeps events for 30 days. Retrying cannot bring this one back.
-      await markProcessed(ctx, id, "resource_missing");
+      await markProcessed(ctx, id, "ignored", "resource_missing");
       return "ignored";
     }
     await recordFailure(ctx, id, err);
     throw err;
   }
+}
+
+interface VerifiedEvent {
+  id: string;
+  type: string;
+  livemode: boolean;
+  /** The subscription it is about, for the error passed to `onError`. */
+  subscriptionId: string | null;
+  run: () => Promise<EventOutcome>;
+}
+
+function subscriptionOf(event: Stripe.Event): string | null {
+  const object = event.data.object as { subscription?: string | { id: string } | null; parent?: Stripe.Invoice.Parent | null };
+  return SUBSCRIPTION_EVENTS.has(event.type) ? objectId(event) : idOf(object.subscription ?? object.parent?.subscription_details?.subscription);
 }
 
 /** Which secret to verify with. The body is not trusted yet; the signature check comes after. */
@@ -243,18 +273,18 @@ export function createWebhookHandler(
   ctx: BillingContext,
   options: WebhookHandlerOptions
 ): (request: Request) => Promise<Response> {
-  if (!options.secret) throw new Error("createWebhookHandler needs the endpoint's signing secret");
-  if (options.tolerance === 0) throw new Error("A tolerance of 0 disables Stripe's timestamp check");
+  if (!options.secret) throw new BillingConfigError("createWebhookHandler needs the endpoint's signing secret");
+  if (options.tolerance === 0) throw new BillingConfigError("A tolerance of 0 disables Stripe's timestamp check");
 
   /** Verifies the request and returns the work to do, or null for a body or signature that is not valid. */
-  const verify = async (raw: string, signature: string): Promise<{ livemode: boolean; run: () => Promise<EventOutcome> } | null> => {
+  const verify = async (raw: string, signature: string): Promise<VerifiedEvent | null> => {
     try {
       if (isThinEvent(raw)) {
         const notification = await ctx.stripe.parseEventNotificationAsync(raw, signature, options.meterErrorSecret!, options.tolerance);
-        return { livemode: notification.livemode, run: () => processEventNotification(ctx, notification) };
+        return { id: notification.id, type: notification.type, livemode: notification.livemode, subscriptionId: null, run: () => processEventNotification(ctx, notification) };
       }
       const event = await ctx.stripe.webhooks.constructEventAsync(raw, signature, options.secret, options.tolerance);
-      return { livemode: event.livemode, run: () => processEvent(ctx, event) };
+      return { id: event.id, type: event.type, livemode: event.livemode, subscriptionId: subscriptionOf(event), run: () => processEvent(ctx, event) };
     } catch {
       return null;
     }
@@ -270,19 +300,25 @@ export function createWebhookHandler(
     }
     const verified = await verify(raw, signature);
     if (!verified) return Response.json({ error: "invalid signature" }, { status: 400 });
+    const failed = (error: unknown) => notify(ctx, error, { source: "webhook", eventId: verified.id, eventType: verified.type });
     if (ctx.livemode !== undefined && verified.livemode !== ctx.livemode) {
       // With a key of the other mode every lookup is a 404, which would be
       // acknowledged as a deleted object. Refuse, so Stripe retries after the key is fixed.
-      return Response.json({ error: "the event and the Stripe key are not of the same mode (sandbox or live)" }, { status: 500 });
+      const message = "the event and the Stripe key are not of the same mode (sandbox or live)";
+      failed(new BillingError(message));
+      return Response.json({ error: message }, { status: 500 });
     }
 
     try {
       const outcome = await verified.run();
+      if (outcome === "subject_mismatch") failed(new SubjectMismatchError(verified.subscriptionId ?? ""));
       if (outcome === "unknown_subject") {
+        failed(new UnknownSubjectError(verified.subscriptionId ?? ""));
         return Response.json({ error: "subscription's subject is not known yet" }, { status: 500 });
       }
       return Response.json({ received: true, outcome });
-    } catch {
+    } catch (error) {
+      failed(error);
       return Response.json({ error: "processing failed" }, { status: 500 });
     }
   };

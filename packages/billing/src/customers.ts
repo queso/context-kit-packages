@@ -1,5 +1,7 @@
 import { eq } from "drizzle-orm";
 import { billingLock } from "./locks.js";
+import { DuplicateCustomersError, InvalidInputError } from "./errors.js";
+import { APP_KEY, isOurs, tag } from "./ownership.js";
 import { billingCustomer } from "./schema/postgres.js";
 import type { BillingContext, BillingDb } from "./types.js";
 
@@ -18,9 +20,9 @@ export function assertSubjectId(subjectId: string): void {
     subjectId.length > MAX_SUBJECT_ID_LENGTH ||
     CONTROL_CHARS.test(subjectId)
   ) {
-    throw new Error(`subjectId must be a non-empty string of at most ${MAX_SUBJECT_ID_LENGTH} characters, without control characters`);
+    throw new InvalidInputError("subjectId", `subjectId must be a non-empty string of at most ${MAX_SUBJECT_ID_LENGTH} characters, without control characters`);
   }
-  if (!PRINTABLE_ASCII.test(subjectId)) throw new Error("subjectId must be printable ASCII");
+  if (!PRINTABLE_ASCII.test(subjectId)) throw new InvalidInputError("subjectId", "subjectId must be printable ASCII");
 }
 
 /** The Stripe customer id for a subject, or null if it has never been created. */
@@ -42,10 +44,6 @@ function errorStatus(err: unknown): number | undefined {
   return typeof status === "number" ? status : undefined;
 }
 
-function duplicatesError(subjectId: string, ids: string[]): Error {
-  return new Error(`Several Stripe customers carry subject_id ${subjectId}: ${ids.join(", ")}. Remove the duplicates.`);
-}
-
 /**
  * Stripe saves the response under an idempotency key, 500s included, so a
  * failed create would replay forever. Before giving up on the key, look for a
@@ -57,16 +55,18 @@ function duplicatesError(subjectId: string, ids: string[]): Error {
  */
 async function findCreatedCustomer(ctx: BillingContext, subjectId: string) {
   const escaped = subjectId.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
-  const found = await ctx.stripe.customers.search({ query: `metadata['subject_id']:'${escaped}'` });
+  const found = await ctx.stripe.customers.search({
+    query: `metadata['subject_id']:'${escaped}' AND metadata['${APP_KEY}']:'${ctx.config.app}'`,
+  });
   let matches = found.data;
   if (matches.length === 0) {
     matches = [];
     const since = Math.floor(Date.now() / 1000) - CREATE_LOOKBACK_SECONDS;
     for await (const customer of ctx.stripe.customers.list({ created: { gte: since }, limit: 100 })) {
-      if (customer.metadata?.subject_id === subjectId) matches.push(customer);
+      if (customer.metadata?.subject_id === subjectId && isOurs(ctx.config, customer.metadata)) matches.push(customer);
     }
   }
-  if (matches.length > 1) throw duplicatesError(subjectId, matches.map((c) => c.id));
+  if (matches.length > 1) throw new DuplicateCustomersError(subjectId, matches.map((c) => c.id));
   return matches[0] ?? null;
 }
 
@@ -120,12 +120,21 @@ export async function ensureCustomer(
   return customerId;
 }
 
+/**
+ * The idempotency key of a subject's create. It carries the app, because two apps
+ * in one account can have the same subject id. An app name has no ":".
+ */
+function customerKey(app: string, subjectId: string): string {
+  return `ckb:customer:${app}:${subjectId}`;
+}
+
 async function createCustomer(ctx: BillingContext, subjectId: string): Promise<string> {
-  const params = { metadata: { subject_id: subjectId } };
+  const params = { metadata: tag(ctx.config, { subject_id: subjectId }) };
+  const key = customerKey(ctx.config.app, subjectId);
   let customer;
   try {
     customer = await ctx.stripe.customers.create(params, {
-      idempotencyKey: `context-kit-billing:customer:${subjectId}`,
+      idempotencyKey: key,
     });
   } catch (err) {
     const status = errorStatus(err);
@@ -137,7 +146,7 @@ async function createCustomer(ctx: BillingContext, subjectId: string): Promise<s
       throw err;
     } else {
       customer = await ctx.stripe.customers.create(params, {
-        idempotencyKey: `context-kit-billing:customer:${subjectId}:retry:${Date.now()}`,
+        idempotencyKey: `ckb:customer-retry:${crypto.randomUUID()}`,
       });
     }
   }

@@ -2,8 +2,9 @@ import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 import { syncSubscription, syncCustomerSubscriptions } from "../subscriptions";
 import { billingCustomer, billingSubscription } from "../schema/postgres";
 import { createTestDb } from "./helpers/db";
-import { FakeStripe } from "./helpers/fake-stripe";
-import { testConfig } from "./helpers/config";
+import { FakeStripe } from "../testing/fake-stripe";
+import { getBillingStatus } from "../status";
+import { testConfig } from "../testing/config";
 import type { BillingContext } from "../types";
 
 let fake: FakeStripe;
@@ -437,5 +438,42 @@ describe("syncCustomerSubscriptions", () => {
     const req = fake.requests.find((r) => r.path === "/v1/subscriptions" && r.method === "GET");
     expect(req?.params).toMatchObject({ customer: "cus_3", status: "all" });
     expect((await rows()).map((r) => r.stripeSubscriptionId).sort()).toEqual(["sub_a", "sub_b"]);
+  });
+});
+
+describe("a cancellation at the end of the period", () => {
+  const end = new Date("2026-02-01T00:00:00Z");
+  const put = (spec: object) =>
+    fake.putSubscription({ id: "sub_1", customer: "cus_1", status: "active", priceIds: ["price_pro"], metadata: { subject_id: "1" }, ...spec });
+  const cancelAt = async () => {
+    await syncSubscription(ctx, "sub_1");
+    return (await getBillingStatus(ctx, "1")).cancelAt;
+  };
+
+  // Stripe documents the first two for the portal: classic billing mode sets both fields, flexible sets cancel_at.
+  test.each([
+    ["both fields", { cancelAt: end.getTime() / 1000, cancelAtPeriodEnd: true }],
+    ["cancel_at alone", { cancelAt: end.getTime() / 1000 }],
+    ["cancel_at_period_end alone", { cancelAtPeriodEnd: true }],
+  ])("shows when Stripe fills %s", async (_name, spec) => {
+    put(spec);
+    expect(await cancelAt()).toEqual(end);
+  });
+
+  test("cancel_at wins when it names another date", async () => {
+    put({ cancelAt: Date.parse("2026-01-20T00:00:00Z") / 1000, cancelAtPeriodEnd: true });
+    expect(await cancelAt()).toEqual(new Date("2026-01-20T00:00:00Z"));
+  });
+
+  test("is gone when the customer takes it back", async () => {
+    put({ cancelAtPeriodEnd: true });
+    await cancelAt();
+    put({});
+    expect(await cancelAt()).toBeNull();
+  });
+
+  test("does not give a subscription that already ended a later date", async () => {
+    put({ status: "canceled", cancelAtPeriodEnd: true, endedAt: Date.parse("2026-01-10T00:00:00Z") / 1000 });
+    expect(await cancelAt()).toBeNull();
   });
 });

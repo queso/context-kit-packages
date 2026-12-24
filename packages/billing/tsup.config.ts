@@ -1,7 +1,7 @@
 import { defineConfig } from "tsup";
 
 export default defineConfig({
-  entry: ["src/index.ts", "src/schema/postgres.ts"],
+  entry: ["src/index.ts", "src/schema/postgres.ts", "src/testing/index.ts"],
   format: ["esm"],
   dts: true,
   sourcemap: true,
