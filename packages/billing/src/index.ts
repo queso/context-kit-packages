@@ -46,6 +46,7 @@ export {
   nextMonthStartUtc,
   resolvePricesByLookupKey,
   AlreadySubscribedError,
+  UnpaidInvoiceError,
   type CheckoutInput,
 } from "./checkout.js";
 export {
@@ -58,7 +59,7 @@ export {
   type PlanChangeResult,
 } from "./plan-change.js";
 export { createPortalSession, bootstrapPortal, type PortalSettings } from "./portal.js";
-export { reconcile, type ReconcileSummary } from "./reconcile.js";
+export { reconcile, ReconcileError, type ReconcileSummary } from "./reconcile.js";
 export { bootstrapCatalog, type Catalog, type BootstrapResult } from "./bootstrap.js";
 
 export type CreateBillingOptions = {
@@ -96,7 +97,8 @@ export function createBilling(options: CreateBillingOptions) {
   else if (options.secretKey) stripe = createStripeClient(options.secretKey, options.stripeOptions);
   else throw new Error("createBilling needs a stripe client or a secretKey");
 
-  const ctx: BillingContext = { db: options.db, stripe, config, ...(options.now ? { now: options.now } : {}) };
+  const livemode = options.secretKey ? { livemode: /^[a-z]+_live_/.test(options.secretKey) } : {};
+  const ctx: BillingContext = { db: options.db, stripe, config, ...livemode, ...(options.now ? { now: options.now } : {}) };
 
   return {
     ctx,

@@ -158,6 +158,16 @@ describe("ensureCustomer", () => {
     expect(await getCustomerId(ctx.db, "20")).toBe("cus_lagging");
   });
 
+  test("the list scan after a 500 covers recent customers only, not the whole account", async () => {
+    fake.failNext((r) => r.method === "POST" && r.path === "/v1/customers", 500);
+    await ensureCustomer(ctx, "22");
+    const scan = fake.requests.find((r) => r.method === "GET" && r.path === "/v1/customers");
+    const gte = Number((scan?.params.created as { gte?: string } | undefined)?.gte);
+    // A failed create can be replayed for as long as Stripe keeps its key: at least 24 hours.
+    expect(Date.now() / 1000 - gte).toBeGreaterThan(2 * 86_400);
+    expect(Date.now() / 1000 - gte).toBeLessThan(31 * 86_400);
+  });
+
   test("throws naming the customers when the list scan finds several", async () => {
     fake.putCustomer("cus_a", { subject_id: "21" });
     fake.putCustomer("cus_b", { subject_id: "21" });
@@ -278,6 +288,9 @@ describe("FakeStripe idempotency", () => {
 describe("assertSubjectId", () => {
   test.each(["\n", "\t", "\u0000", "a\nb", "ab\u007f", "a\u0085b"])("rejects control characters: %j", (id) => {
     expect(() => assertSubjectId(id)).toThrow(/subjectId/);
+  });
+  test.each(["日本", "café"])("rejects %s, which cannot go into an idempotency key header", (id) => {
+    expect(() => assertSubjectId(id)).toThrow(/ASCII/);
   });
   test.each(["12345", "org:acme", "o'brien"])("accepts %s", (id) => {
     expect(() => assertSubjectId(id)).not.toThrow();

@@ -18,7 +18,7 @@ export function getBilling(): Billing {
       fallbackPlan: null,
       overage: { priceLookupKey: "okm_credit_overage", meterEventName: "okm_credits" },
       gracePeriodDays: 7,
-      invoiceGraceHours: 24,
+      invoiceGraceHours: 23, // an hour less than the setting in Stripe, see step 12
     },
   })
   return instance

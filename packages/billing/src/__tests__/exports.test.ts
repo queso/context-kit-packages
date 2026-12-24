@@ -56,6 +56,13 @@ describe("createBilling", () => {
     expect(billing.stripe).toBeDefined();
   });
 
+  test("knows the Stripe mode from the key, and leaves it open for a client it was given", async () => {
+    const { db } = await createTestDb();
+    expect(pkg.createBilling({ db, secretKey: "rk_test_123", config: testConfig }).ctx.livemode).toBe(false);
+    expect(pkg.createBilling({ db, secretKey: "sk_live_123", config: testConfig }).ctx.livemode).toBe(true);
+    expect(pkg.createBilling({ db, stripe: fake.client(), config: testConfig }).ctx.livemode).toBeUndefined();
+  });
+
   test("binds every operation to the same context", async () => {
     const { db } = await createTestDb();
     const billing = pkg.createBilling({ db, stripe: fake.client(), config: testConfig });

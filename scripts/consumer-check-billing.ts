@@ -187,7 +187,7 @@ function postEvent(event: Record<string, unknown>, secret: string): Promise<Resp
 async function seed(sql: SQL) {
   const start = new Date(Date.now() - 86_400_000);
   const end = new Date(Date.now() + 20 * 86_400_000);
-  await sql`insert into accounts (id, login) values (1, 'octo')`;
+  await sql`insert into accounts (id, login) values (1, 'octo'), (2, 'hexa')`;
   await sql`insert into billing_customer (subject_id, stripe_customer_id, livemode) values ('1', 'cus_consumer_check', false)`;
   await sql`
     insert into billing_subscription
@@ -201,7 +201,8 @@ async function checkUsage(sql: SQL) {
   const rows = await sql`select source_id, value::int as value, status from billing_usage_report order by 1`;
   // Pro includes 250: the first run stays inside it, the second passes it by 20, and its repeat adds nothing.
   const got = rows.map((row: { source_id: string; value: number; status: string }) => `${row.source_id} ${row.value} ${row.status}`);
-  check(got.join() === "run_1 0 skipped,run_2 20 pending", "240 and 30 credits on Pro enqueue 20 credits of overage, once", got);
+  check(got.slice(0, 2).join() === "run_1 0 skipped,run_2 20 pending", "240 and 30 credits on Pro enqueue 20 credits of overage, once", got);
+  check(got.slice(2).join() === "run_3 10 pending", "a run whose plan ended meanwhile is billed under the plan that let it in", got);
 }
 
 async function checkHttp(sql: SQL) {
@@ -217,11 +218,13 @@ async function checkHttp(sql: SQL) {
   check(report.status === 200, "the usage job runs with the right one (200)", report.status);
 
   // An event type the package does not act on: it is verified and stored, and Stripe is not called.
-  const event = { id: "evt_consumer_check", object: "event", type: "customer.created", data: { object: { id: "cus_1", object: "customer" } } };
+  const event = { id: "evt_consumer_check", object: "event", type: "customer.created", livemode: false, data: { object: { id: "cus_1", object: "customer" } } };
   const forged = await postEvent(event, "whsec_someone_else");
   check(forged.status === 400, "the webhook refuses a wrong signature (400)", forged.status);
   const signed = await postEvent(event, WEBHOOK_SECRET);
   check(signed.status === 200, "the webhook accepts a signed event (200)", signed.status);
+  const live = await postEvent({ ...event, id: "evt_live", livemode: true }, WEBHOOK_SECRET);
+  check(live.status === 500, "a live event is refused while the key is a sandbox key (500)", live.status);
   // A thin event of a type the package ignores, so nothing is fetched from Stripe either.
   const thin = { id: "evt_consumer_check_thin", object: "v2.core.event", type: "v1.customer.created", livemode: false, created: new Date().toISOString() };
   const crossed = await postEvent(thin, WEBHOOK_SECRET);

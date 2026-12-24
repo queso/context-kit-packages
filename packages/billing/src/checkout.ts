@@ -17,6 +17,26 @@ export class AlreadySubscribedError extends Error {
   }
 }
 
+/**
+ * The subject's customer has an open invoice, for example from a subscription
+ * that Stripe canceled after failed payments. Send the customer to `url` to pay
+ * it. Voiding the invoice in Stripe lifts the refusal.
+ */
+export class UnpaidInvoiceError extends Error {
+  constructor(
+    readonly subjectId: string,
+    readonly invoiceId: string,
+    /** In the currency's smallest unit. */
+    readonly amountDue: number,
+    readonly currency: string,
+    /** Stripe's payment page for the invoice. */
+    readonly url: string | null
+  ) {
+    super(`subject ${subjectId} has unpaid invoice ${invoiceId}; it has to be paid or voided before a new Checkout`);
+    this.name = "UnpaidInvoiceError";
+  }
+}
+
 /** 00:00 UTC on the first day of the month after `now`. */
 export function nextMonthStartUtc(now: Date): Date {
   return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
@@ -71,6 +91,8 @@ export function buildCheckoutParams(
     mode: "subscription",
     customer: input.customer,
     client_reference_id: input.subjectId,
+    // Marks the session as this package's. A Payment Link URL can set client_reference_id, but not metadata.
+    metadata: { subject_id: input.subjectId },
     line_items: [
       { price: input.basePriceId, quantity: 1 },
       // Stripe: "Quantity should not be defined when recurring.usage_type=metered."
@@ -103,7 +125,7 @@ export interface CheckoutInput {
   /** Include `{CHECKOUT_SESSION_ID}` so the success page can call completeCheckout. */
   successUrl: string;
   cancelUrl: string;
-  /** Used only when the Stripe customer is created by this call. */
+  /** Applied to the Stripe customer on every call. With `automaticTax`, leave `name` out: it would replace the name Checkout collected. */
   customer?: CustomerDetails;
   /**
    * Renew on the 1st of each month at 00:00 UTC so Stripe's billing period
@@ -135,26 +157,35 @@ export async function createCheckoutSession(
 
   const prices = await resolvePricesByLookupKey(ctx.stripe, [planLookupKey, ctx.config.overage.priceLookupKey]);
 
+  const [live] = await ctx.db
+    .select({ id: billingSubscription.stripeSubscriptionId })
+    .from(billingSubscription)
+    .where(and(eq(billingSubscription.subjectId, input.subjectId), inArray(billingSubscription.status, LIVE_STATUSES)));
+  if (live) throw new AlreadySubscribedError(input.subjectId, live.id);
+
+  // Before the transaction below, so its mapping is kept when Stripe refuses the session.
+  const customer = await ensureCustomer(ctx, input.subjectId, input.customer);
+
+  // A Checkout can complete before its subscription is synced locally, so the
+  // local check above is not enough: ask Stripe too.
+  const refuseSubscribed = async () => {
+    for await (const sub of ctx.stripe.subscriptions.list({ customer, status: "all", limit: 100 })) {
+      if (LIVE_STATUSES.includes(sub.status)) throw new AlreadySubscribedError(input.subjectId, sub.id);
+    }
+  };
+
   // The live-subscription check, the expiry of older open sessions and the
   // create run under one lock per subject, so two concurrent calls cannot each
   // pass the check and leave two open sessions. The lock is held across a few
   // Stripe calls and only blocks Checkouts for the same subject.
   return ctx.db.transaction(async (tx) => {
     await billingLock(tx, "checkout:" + input.subjectId);
-    const txCtx = { ...ctx, db: tx };
-
-    const [live] = await tx
-      .select({ id: billingSubscription.stripeSubscriptionId })
-      .from(billingSubscription)
-      .where(and(eq(billingSubscription.subjectId, input.subjectId), inArray(billingSubscription.status, LIVE_STATUSES)));
-    if (live) throw new AlreadySubscribedError(input.subjectId, live.id);
-
-    const customer = await ensureCustomer(txCtx, input.subjectId, input.customer);
-
-    // A Checkout can complete before its subscription is synced locally, so the
-    // local check above is not enough: ask Stripe too.
-    for await (const sub of ctx.stripe.subscriptions.list({ customer, status: "all", limit: 100 })) {
-      if (LIVE_STATUSES.includes(sub.status)) throw new AlreadySubscribedError(input.subjectId, sub.id);
+    await refuseSubscribed();
+    // A new subscription must not be a way around the last one's unpaid invoice.
+    for await (const invoice of ctx.stripe.invoices.list({ customer, status: "open", limit: 100 })) {
+      if (invoice.amount_remaining > 0) {
+        throw new UnpaidInvoiceError(input.subjectId, invoice.id!, invoice.amount_remaining, invoice.currency, invoice.hosted_invoice_url ?? null);
+      }
     }
 
     const params = buildCheckoutParams(ctx.config, {
@@ -175,8 +206,21 @@ export async function createCheckoutSession(
     // Each call creates its session and then expires every other open one, so
     // a subject has at most one older open session when the next call runs and
     // this loop normally makes one call. It stays sequential.
-    for await (const old of ctx.stripe.checkout.sessions.list({ customer, status: "open", limit: 100 })) {
-      if (old.id !== session.id) await ctx.stripe.checkout.sessions.expire(old.id);
+    // The customer may have completed an older session since the first check, or
+    // while this loop runs (its expiry then fails). So look for a subscription
+    // once more before handing out the new session, and expire it if there is one.
+    try {
+      let expiryFailed: unknown;
+      for await (const old of ctx.stripe.checkout.sessions.list({ customer, status: "open", limit: 100 })) {
+        if (old.id === session.id) continue;
+        await ctx.stripe.checkout.sessions.expire(old.id).catch((err: unknown) => (expiryFailed ??= err));
+      }
+      await refuseSubscribed();
+      if (expiryFailed) throw expiryFailed;
+    } catch (err) {
+      // Its URL was never returned, so nobody can pay it even if this fails.
+      await ctx.stripe.checkout.sessions.expire(session.id).catch(() => {});
+      throw err;
     }
     return { id: session.id, url: session.url };
   });
@@ -184,15 +228,16 @@ export async function createCheckoutSession(
 
 /**
  * Maps a subject to the Stripe customer a Checkout Session used. Does nothing
- * when the session has no customer or the mapping already exists.
+ * when the session has no customer, was not created by this package, or the
+ * mapping already exists.
  */
 export async function recordSessionCustomer(
   db: BillingDb,
-  session: Pick<Stripe.Checkout.Session, "customer" | "livemode">,
+  session: Pick<Stripe.Checkout.Session, "customer" | "livemode" | "metadata">,
   subjectId: string
 ): Promise<void> {
   const customerId = typeof session.customer === "string" ? session.customer : session.customer?.id;
-  if (!customerId) return;
+  if (!customerId || session.metadata?.subject_id !== subjectId) return;
   await db
     .insert(billingCustomer)
     .values({ subjectId, stripeCustomerId: customerId, livemode: session.livemode })

@@ -23,6 +23,7 @@ function row(overrides: Partial<SubscriptionRow>): SubscriptionRow {
     currentPeriodStart: new Date("2026-01-01T00:00:00Z"),
     currentPeriodEnd: new Date("2026-02-01T00:00:00Z"),
     cancelAt: null,
+    endedAt: null,
     trialEnd: null,
     pastDueSince: null,
     livemode: false,

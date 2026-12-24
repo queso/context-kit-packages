@@ -150,7 +150,7 @@ describe("usage outbox", () => {
         timestamp: String(occurredAt.getTime() / 1000),
         payload: { stripe_customer_id: "cus_100", value: "3" },
       });
-      expect(call?.idempotencyKey).toBe("context-kit-billing:meter:run_1:1");
+      expect(call?.idempotencyKey).toStartWith("context-kit-billing:meter:run_1:");
       expect(await rowFor("run_1")).toMatchObject({ status: "sent", attempts: 1, sentAt: NOW, firstAttemptAt: NOW });
     });
 
@@ -208,10 +208,13 @@ describe("usage outbox", () => {
       expect(meterCalls().filter((c) => c.params.identifier === "run_1")).toHaveLength(1);
     });
 
-    test("a subject with no Stripe customer is marked failed", async () => {
+    test("a subject with no Stripe customer waits for the mapping, and goes to needs_review if none appears", async () => {
       await enqueueUsage(ctx, { sourceId: "run_x", subjectId: "nobody", value: 3, occurredAt: NOW });
-      expect((await reportPendingUsage(ctx)).failed).toBe(1);
-      expect(await rowFor("run_x")).toMatchObject({ status: "failed", lastError: "no_customer" });
+      expect((await reportPendingUsage(ctx)).retry).toBe(1);
+      expect(await rowFor("run_x")).toMatchObject({ status: "pending", lastError: "no_customer" });
+      clock = new Date(NOW.getTime() + 21 * 3_600_000);
+      expect((await reportPendingUsage(ctx)).needsReview).toBe(1);
+      expect(await rowFor("run_x")).toMatchObject({ status: "needs_review", lastError: "no_customer" });
       expect(meterCalls()).toHaveLength(0);
     });
 
@@ -287,11 +290,36 @@ describe("usage outbox", () => {
       fake.failNext((r) => r.path === "/v1/billing/meter_events", 500);
       await reportPendingUsage(ctx);
       await reportPendingUsage(ctx);
-      expect(meterCalls().map((c) => c.idempotencyKey)).toEqual([
-        "context-kit-billing:meter:run_1:1",
-        "context-kit-billing:meter:run_1:2",
-      ]);
+      expect(new Set(meterCalls().map((c) => c.idempotencyKey)).size).toBe(2);
       expect(meterCalls().map((c) => c.params.identifier)).toEqual(["run_1", "run_1"]);
+    });
+
+    test("a refusal Stripe saved under its key is not replayed once the cause is fixed", async () => {
+      await enqueueUsage(ctx, { sourceId: "run_1", subjectId: "100", value: 3, occurredAt: NOW });
+      fake.failAndCache((r) => r.path === "/v1/billing/meter_events", 400, {
+        error: { type: "invalid_request_error", code: "archived_meter", message: "The meter must be Active to submit events." },
+      });
+      await expect(reportPendingUsage(ctx)).rejects.toBeInstanceOf(UsageReportingBlockedError);
+      // The meter is active again.
+      expect((await reportPendingUsage(ctx)).sent).toBe(1);
+    });
+
+    test("usage of a period that an immediate cancellation cut short is marked failed: Stripe discards it", async () => {
+      await ctx.db.update(billingSubscription).set({ status: "canceled", endedAt: new Date("2026-01-15T00:00:00Z") });
+      await enqueueUsage(ctx, { sourceId: "run_cut", subjectId: "100", value: 3, occurredAt: new Date("2026-01-10T00:00:00Z") });
+      await enqueueUsage(ctx, { sourceId: "run_after", subjectId: "100", value: 3, occurredAt: new Date("2026-01-16T00:00:00Z") });
+      expect((await reportPendingUsage(ctx)).failed).toBe(2);
+      expect(await rowFor("run_cut")).toMatchObject({ status: "failed", lastError: "canceled_without_final_invoice" });
+      expect(await rowFor("run_after")).toMatchObject({ status: "failed", lastError: "no_active_subscription" });
+      expect(meterCalls()).toHaveLength(0);
+    });
+
+    test("a cancellation at the period end still bills that period", async () => {
+      const end = new Date("2026-02-01T00:00:00Z");
+      clock = new Date("2026-02-01T00:20:00Z");
+      await ctx.db.update(billingSubscription).set({ status: "canceled", endedAt: end });
+      await enqueueUsage(ctx, { sourceId: "run_last", subjectId: "100", value: 3, occurredAt: new Date("2026-01-31T23:00:00Z") });
+      expect((await reportPendingUsage(ctx)).sent).toBe(1);
     });
 
     test("usage written before the subscription has synced waits instead of failing", async () => {
@@ -354,7 +382,6 @@ describe("usage outbox", () => {
         ["a missing meter (documented code)", 400, { error: { type: "invalid_request_error", code: "no_meter", message: "A meter must exist to submit events." } }, "meter"],
         ["an archived meter (documented code)", 400, { error: { type: "invalid_request_error", code: "archived_meter", message: "The meter must be Active to submit events." } }, "meter"],
         ["a missing meter (message only)", 400, { error: { type: "invalid_request_error", message: "No active meter found with event_name test_credits." } }, "meter"],
-        ["a 4xx the package does not recognise", 400, { error: { type: "invalid_request_error", code: "brand_new_code", message: "Something new." } }, "unexpected"],
       ];
 
       test.each(cases)("%s leaves every row pending and throws", async (_name, status, body, reason) => {
@@ -380,6 +407,30 @@ describe("usage outbox", () => {
 
         // Once the configuration is fixed, the same rows go through.
         expect((await reportPendingUsage(ctx)).sent).toBe(2);
+      });
+
+      test("a 4xx the package does not recognise blocks its row, lets the other rows go, and throws", async () => {
+        await ctx.db.insert(billingCustomer).values({ subjectId: "200", stripeCustomerId: "cus_200", livemode: false });
+        const [sub] = await ctx.db.select().from(billingSubscription);
+        await ctx.db.insert(billingSubscription).values({ ...sub!, stripeSubscriptionId: "sub_200", subjectId: "200", stripeCustomerId: "cus_200" });
+        await enqueueUsage(ctx, { sourceId: "run_bad", subjectId: "100", value: 3, occurredAt: NOW });
+        await enqueueUsage(ctx, { sourceId: "run_good", subjectId: "200", value: 4, occurredAt: NOW });
+        fake.failNext((r) => r.params.identifier === "run_bad", 400, 2, {
+          error: { type: "invalid_request_error", code: "brand_new_code", message: "Something new." },
+        });
+
+        const err = await reportPendingUsage(ctx).catch((e) => e);
+
+        expect(err).toBeInstanceOf(UsageReportingBlockedError);
+        expect(err).toMatchObject({ reason: "unexpected", statusCode: 400, stripeCode: "brand_new_code", summary: { sent: 1, blocked: 1 } });
+        // It counts as an attempt, so the row yields to newer ones. Nothing reached Stripe, so the resend clock does not start.
+        expect(await rowFor("run_bad")).toMatchObject({ status: "pending", attempts: 1, firstAttemptAt: null });
+        expect((await rowFor("run_bad"))?.lastError).toContain("unexpected");
+
+        await enqueueUsage(ctx, { sourceId: "run_new", subjectId: "200", value: 1, occurredAt: NOW });
+        expect(await reportPendingUsage(ctx, { limit: 1 })).toMatchObject({ sent: 1, blocked: 0 });
+        await expect(reportPendingUsage(ctx)).rejects.toBeInstanceOf(UsageReportingBlockedError);
+        expect((await reportPendingUsage(ctx)).sent).toBe(1);
       });
 
       test("an allowlisted row error whose message mentions a meter fails the row instead of blocking", async () => {
@@ -459,6 +510,15 @@ describe("usage outbox", () => {
         });
         const err = await reportPendingUsage(ctx).catch((e) => e);
         expect(err).toBeInstanceOf(UsageReportingBlockedError);
+      });
+
+      test("identifiers that differ only by case are different events", async () => {
+        await enqueueUsage(ctx, { sourceId: "run_abc", subjectId: "100", value: 3, occurredAt: NOW });
+        fake.failNext((r) => r.path === "/v1/billing/meter_events", 400, 1, {
+          error: { type: "invalid_request_error", message: "An event already exists with identifier run_ABC." },
+        });
+        await expect(reportPendingUsage(ctx)).rejects.toBeInstanceOf(UsageReportingBlockedError);
+        expect((await rowFor("run_abc"))?.status).toBe("pending");
       });
 
       test("a refusal naming a different identifier is not taken as ours", async () => {
@@ -874,6 +934,10 @@ describe("usage outbox", () => {
         expect(summary).toMatchObject({ sent: 0, retry: 1 });
         expect(await rowFor("run_1")).toMatchObject({ status: "pending", leaseId: "newer-reporter" });
       });
+    });
+
+    test("a source id that cannot go into a request header is refused when it is enqueued", async () => {
+      await expect(enqueueUsage(ctx, { sourceId: "run_日本", subjectId: "100", value: 1, occurredAt: NOW })).rejects.toThrow(/ASCII/);
     });
 
     test("respects the batch limit", async () => {

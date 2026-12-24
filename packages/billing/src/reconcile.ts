@@ -2,6 +2,7 @@ import { and, eq } from "drizzle-orm";
 import type Stripe from "stripe";
 import { billingLock } from "./locks.js";
 import { billingCustomer, billingSubscription } from "./schema/postgres.js";
+import { redact } from "./redact.js";
 import { syncCustomerSubscriptions, syncSubscription } from "./subscriptions.js";
 import type { BillingContext } from "./types.js";
 
@@ -12,6 +13,18 @@ export interface ReconcileSummary {
   repairedCustomers: number;
   /** Subjects that had several tagged Stripe customers. */
   duplicateSubjects: number;
+}
+
+/** Some customers could not be synced. The others were; `summary` counts what was done. */
+export class ReconcileError extends Error {
+  constructor(
+    readonly failures: { customerId: string; error: unknown }[],
+    readonly summary: ReconcileSummary
+  ) {
+    const first = failures.slice(0, 5).map((f) => `${f.customerId}: ${redact(f.error instanceof Error ? f.error.message : String(f.error))}`);
+    super(`${failures.length} of ${summary.customers} customers could not be synced. ${first.join("; ")}`);
+    this.name = "ReconcileError";
+  }
 }
 
 // These per-candidate checks run only for subjects with several tagged customers
@@ -69,6 +82,7 @@ async function removeVanishedSubscriptions(ctx: BillingContext, customerId: stri
  * Subscriptions of every tagged customer are synced, mapped or not. When the
  * mapped customer of a subject has no live subscription and exactly one other
  * customer of that subject has one, the mapping moves to that customer.
+ * A customer that fails does not stop the others; ReconcileError is thrown at the end.
  * It uses the list APIs throughout, never search, which can lag behind writes.
  */
 export async function reconcile(
@@ -130,14 +144,21 @@ export async function reconcile(
 
   const customers = await ctx.db.select({ id: billingCustomer.stripeCustomerId }).from(billingCustomer);
   const ids = new Set([...customers.map((c) => c.id), ...extraCustomerIds]);
+  const failures: { customerId: string; error: unknown }[] = [];
   for (const id of ids) {
     summary.customers++;
-    const results = await syncCustomerSubscriptions(ctx, id);
-    for (const result of results) {
-      if (result.outcome === "synced") summary.subscriptions++;
-      else summary.unknownSubject++;
+    try {
+      const results = await syncCustomerSubscriptions(ctx, id);
+      for (const result of results) {
+        if (result.outcome === "synced") summary.subscriptions++;
+        else summary.unknownSubject++;
+      }
+      await removeVanishedSubscriptions(ctx, id, new Set(results.map((r) => r.subscriptionId)));
+    } catch (error) {
+      // The customers after this one still need their repair.
+      failures.push({ customerId: id, error });
     }
-    await removeVanishedSubscriptions(ctx, id, new Set(results.map((r) => r.subscriptionId)));
   }
+  if (failures.length > 0) throw new ReconcileError(failures, summary);
   return summary;
 }

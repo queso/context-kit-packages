@@ -50,6 +50,8 @@ export const billingSubscription = pgTable(
     currentPeriodStart: timestamp("current_period_start", tz),
     currentPeriodEnd: timestamp("current_period_end", tz),
     cancelAt: timestamp("cancel_at", tz),
+    /** When it ended. Before current_period_end, it was canceled immediately and Stripe discarded the period's metered usage. */
+    endedAt: timestamp("ended_at", tz),
     trialEnd: timestamp("trial_end", tz),
     /** When the unpaid invoice was finalized; the grace period counts from here. */
     pastDueSince: timestamp("past_due_since", tz),

@@ -82,16 +82,20 @@ async function resolveSubject(
  * When the subscription's unpaid stretch began, which is where the grace period
  * counts from. It is the finalization time of the oldest open invoice, not the
  * latest one: a renewal while past_due adds a newer invoice, and counting from
- * that would restart the grace period every month. A previously stored value is
- * kept if it is earlier (for example, the old invoice was marked uncollectible)
- * and no invoice has been paid since it; the current time is the fallback, so a
- * past_due row is never without one.
+ * that would restart the grace period every month. An invoice left open from
+ * before the newest paid one belongs to an earlier stretch and does not count. A
+ * previously stored value is kept if it is earlier (for example, the old invoice
+ * was marked uncollectible) and no invoice has been paid since it; the current
+ * time is the fallback, so a past_due row is never without one.
  */
 async function firstUnpaidAt(ctx: BillingContext, sub: Stripe.Subscription, now: Date): Promise<Date> {
+  // Stripe lists invoices newest first.
+  const paid = (await ctx.stripe.invoices.list({ subscription: sub.id, status: "paid", limit: 1 })).data[0];
+  const paidInvoiceFrom = fromUnix(paid?.status_transitions?.finalized_at);
   const candidates: Date[] = [];
   for await (const invoice of ctx.stripe.invoices.list({ subscription: sub.id, status: "open", limit: 100 })) {
     const finalized = fromUnix(invoice.status_transitions?.finalized_at);
-    if (finalized) candidates.push(finalized);
+    if (finalized && !(paidInvoiceFrom && finalized < paidInvoiceFrom)) candidates.push(finalized);
   }
   const [stored] = await ctx.db
     .select({ since: billingSubscription.pastDueSince })
@@ -99,10 +103,8 @@ async function firstUnpaidAt(ctx: BillingContext, sub: Stripe.Subscription, now:
     .where(eq(billingSubscription.stripeSubscriptionId, sub.id));
   if (stored?.since) {
     // A payment after the stored date means that unpaid stretch ended, even if
-    // the sync that saw the subscription active again was missed. Stripe lists
-    // invoices newest first.
-    const paid = await ctx.stripe.invoices.list({ subscription: sub.id, status: "paid", limit: 1 });
-    const paidAt = fromUnix(paid.data[0]?.status_transitions?.paid_at);
+    // the sync that saw the subscription active again was missed.
+    const paidAt = fromUnix(paid?.status_transitions?.paid_at);
     if (!paidAt || paidAt <= stored.since) candidates.push(stored.since);
   }
   if (candidates.length === 0) return now;
@@ -125,8 +127,17 @@ async function storeSubscription(
   if ("problem" in resolved) return { outcome: resolved.problem, subscriptionId: sub.id };
   const { subjectId } = resolved;
 
-  // Only a licensed item can be the base. With none, there is no plan.
-  const { licensed: [baseItem], overage: overageItem } = splitItems(ctx.config, sub);
+  // Usage reporting and plan changes look the customer up by subject, so a
+  // subject known only from metadata is mapped here. An existing mapping stands.
+  const customerId = idOf(sub.customer);
+  if (customerId) {
+    await ctx.db.insert(billingCustomer).values({ subjectId, stripeCustomerId: customerId, livemode: sub.livemode }).onConflictDoNothing();
+  }
+
+  // Only a licensed item can be the base. With none, there is no plan. An
+  // add-on the config does not know must not hide the plan next to it.
+  const { licensed, overage: overageItem } = splitItems(ctx.config, sub);
+  const baseItem = licensed.find((i) => planKeyForPrice(ctx.config, i.price) !== null) ?? licensed[0];
 
   const now = ctx.now?.() ?? new Date();
   // Only past_due has a grace period; unpaid gives no paid plan by design (#7).
@@ -135,7 +146,7 @@ async function storeSubscription(
   const values = {
     stripeSubscriptionId: sub.id,
     subjectId,
-    stripeCustomerId: idOf(sub.customer) ?? "",
+    stripeCustomerId: customerId ?? "",
     status: sub.status,
     planKey: baseItem ? planKeyForPrice(ctx.config, baseItem.price) : null,
     basePriceId: baseItem?.price.id ?? null,
@@ -145,6 +156,7 @@ async function storeSubscription(
     currentPeriodStart: fromUnix(baseItem?.current_period_start ?? overageItem?.current_period_start),
     currentPeriodEnd: fromUnix(baseItem?.current_period_end ?? overageItem?.current_period_end),
     cancelAt: fromUnix(sub.cancel_at),
+    endedAt: fromUnix(sub.ended_at),
     trialEnd: fromUnix(sub.trial_end),
     pastDueSince,
     livemode: sub.livemode,

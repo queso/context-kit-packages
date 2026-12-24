@@ -38,7 +38,9 @@ export interface BillingConfig {
   /**
    * The Stripe account's invoice finalization grace period, in hours. Usage older
    * than the current period start minus this window can no longer reach an
-   * invoice. Stripe's default is 1 hour; the maximum is 72.
+   * invoice. Stripe's default is 1 hour; the maximum is 72. Set it an hour below
+   * the account's value: Stripe processes meter events after accepting them, so
+   * one sent in the last minutes can miss the invoice.
    */
   invoiceGraceHours?: number;
   /** Turn on Stripe Tax in Checkout. Off by default; see the README before enabling. */
@@ -49,6 +51,8 @@ export interface BillingContext {
   db: BillingDb;
   stripe: Stripe;
   config: BillingConfig;
+  /** The mode of the Stripe key, when known. Webhook events of the other mode are refused. */
+  livemode?: boolean;
   /** Injected clock for tests. Defaults to `() => new Date()`. */
   now?: () => Date;
 }

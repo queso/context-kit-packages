@@ -337,6 +337,62 @@ describe("syncSubscription", () => {
   });
 });
 
+describe("syncSubscription: attribution, plan item and end", () => {
+  test("a subject known only from metadata gets its customer mapping, so usage and plan changes find it", async () => {
+    fake.putSubscription({ id: "sub_1", customer: "cus_1", status: "active", priceIds: ["price_pro"], metadata: { subject_id: "1" } });
+    await syncSubscription(ctx, "sub_1");
+    expect(await ctx.db.select().from(billingCustomer)).toEqual([
+      expect.objectContaining({ subjectId: "1", stripeCustomerId: "cus_1", livemode: false }),
+    ]);
+  });
+
+  test("it does not move a subject that is mapped to another customer", async () => {
+    await ctx.db.insert(billingCustomer).values({ subjectId: "1", stripeCustomerId: "cus_first", livemode: false });
+    fake.putSubscription({ id: "sub_1", customer: "cus_1", status: "active", priceIds: ["price_pro"], metadata: { subject_id: "1" } });
+    await syncSubscription(ctx, "sub_1");
+    expect((await ctx.db.select().from(billingCustomer)).map((c) => c.stripeCustomerId)).toEqual(["cus_first"]);
+  });
+
+  test("the plan is found when another licensed item comes first", async () => {
+    fake.putSubscription({ id: "sub_1", customer: "cus_1", status: "active", priceIds: ["price_unknown", "price_pro", "price_over"], metadata: { subject_id: "1" } });
+    await syncSubscription(ctx, "sub_1");
+    expect((await rows())[0]).toMatchObject({ planKey: "pro", basePriceId: "price_pro" });
+  });
+
+  test("stores when the subscription ended", async () => {
+    const ended = Date.parse("2026-01-09T00:00:00Z") / 1000;
+    fake.putSubscription({ id: "sub_1", customer: "cus_1", status: "canceled", priceIds: ["price_pro"], metadata: { subject_id: "1" }, endedAt: ended });
+    await syncSubscription(ctx, "sub_1");
+    expect((await rows())[0]?.endedAt).toEqual(new Date("2026-01-09T00:00:00Z"));
+  });
+
+  test("an old invoice left open does not use up the grace period of a later failure", async () => {
+    const day = (d: string) => Date.parse(`${d}T00:00:00Z`) / 1000;
+    // October was never paid, November was, and January failed.
+    fake.putSubscription({
+      id: "sub_1", customer: "cus_1", status: "past_due", priceIds: ["price_pro"], metadata: { subject_id: "1" },
+      openInvoicesFinalizedAt: [day("2025-10-01"), day("2026-01-08")],
+      paidInvoicesPaidAt: [day("2025-11-02")],
+    });
+    await syncSubscription(ctx, "sub_1");
+    expect((await rows())[0]?.pastDueSince).toEqual(new Date("2026-01-08T00:00:00Z"));
+  });
+
+  test("paying an older invoice late does not restart the grace period of a newer one", async () => {
+    const day = (d: string) => Date.parse(`${d}T00:00:00Z`) / 1000;
+    fake.putSubscription({
+      id: "sub_1", customer: "cus_1", status: "past_due", priceIds: ["price_pro"], metadata: { subject_id: "1" },
+      openInvoicesFinalizedAt: [day("2026-01-02")],
+      paidInvoicesPaidAt: [day("2026-01-05")],
+    });
+    const paid = fake.invoices.get("in_sub_1_paid0")!;
+    paid.created = day("2025-12-01");
+    (paid.status_transitions as Record<string, unknown>).finalized_at = day("2025-12-01");
+    await syncSubscription(ctx, "sub_1");
+    expect((await rows())[0]?.pastDueSince).toEqual(new Date("2026-01-02T00:00:00Z"));
+  });
+});
+
 describe("syncCustomerSubscriptions", () => {
   test("syncs every subscription of the customer, canceled ones included", async () => {
     await ctx.db.insert(billingCustomer).values({ subjectId: "300", stripeCustomerId: "cus_3", livemode: false });

@@ -105,13 +105,26 @@ export async function bootstrapCatalog(
   const overageFound = byKey.get(config.overage.priceLookupKey);
   if (overageFound) {
     const priceMeterId = byPrice.get(config.overage.priceLookupKey)!.recurring?.meter;
-    if (priceMeterId !== meter?.id) {
+    if (!priceMeterId || priceMeterId !== meter?.id) {
       throw new Error(
         `Price ${overageFound} (${config.overage.priceLookupKey}) bills meter ${priceMeterId ?? "none"}, but ${
           meter
             ? `the meter for event name "${config.overage.meterEventName}" is ${meter.id}`
             : `no meter exists for event name "${config.overage.meterEventName}"`
         }; archive the price or point the config at the right meter`
+      );
+    }
+  }
+
+  // An existing price keeps billing its own amount whatever the catalog says, so
+  // a difference is an error rather than something a run could appear to apply.
+  const amounts = [...paid.map(([planKey, p]) => [p.priceLookupKey!, catalog.plans[planKey]!.unitAmount] as const), [config.overage.priceLookupKey, catalog.overage.unitAmount] as const];
+  for (const [lookupKey, unitAmount] of amounts) {
+    const price = byPrice.get(lookupKey);
+    if (price && (price.unit_amount !== unitAmount || price.currency !== catalog.currency)) {
+      throw new Error(
+        `Price ${price.id} (${lookupKey}) is ${price.unit_amount} ${price.currency} in Stripe, but the catalog says ${unitAmount} ${catalog.currency}. ` +
+          "Create the new price in Stripe with transfer_lookup_key, or correct the catalog"
       );
     }
   }

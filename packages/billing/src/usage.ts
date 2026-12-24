@@ -1,6 +1,8 @@
 import { and, asc, desc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import type Stripe from "stripe";
 import { billingCustomer, billingSubscription, billingUsageReport } from "./schema/postgres.js";
+import { PRINTABLE_ASCII } from "./customers.js";
+import { redact } from "./redact.js";
 import type { BillingContext } from "./types.js";
 
 const HOUR_MS = 3_600_000;
@@ -38,7 +40,7 @@ export function computeOverage(input: { includedUnits: number; usedBefore: numbe
 }
 
 export interface UsageRecord {
-  /** Unique id of the usage source, e.g. the ledger's run id. Becomes the meter event identifier. */
+  /** Unique id of the usage source across all subjects, e.g. the ledger's run id. Printable ASCII. Becomes the meter event identifier. */
   sourceId: string;
   subjectId: string;
   /** Units to bill (the overage part, for the overage meter). A non-negative integer. */
@@ -63,6 +65,7 @@ export async function enqueueUsage(ctx: BillingContext, record: UsageRecord): Pr
   if (!record.sourceId || record.sourceId.length > MAX_SOURCE_ID_LENGTH) {
     throw new Error(`sourceId must be 1 to ${MAX_SOURCE_ID_LENGTH} characters`);
   }
+  if (!PRINTABLE_ASCII.test(record.sourceId)) throw new Error("sourceId must be printable ASCII");
   assertNonNegativeInteger("value", record.value);
 
   const status = record.value === 0 ? "skipped" : "pending";
@@ -193,14 +196,13 @@ export function isDuplicateIdentifierError(err: unknown, identifier: string): bo
   const e = err as StripeErrorLike;
   if (e?.statusCode !== 400) return false;
   if (e.code === "duplicate_meter_event") return true;
-  const message = stripeMessage(e).trim().toLowerCase();
+  const message = stripeMessage(e).trim();
   const prefix = "an event already exists with identifier ";
-  if (!message.startsWith(prefix)) return false;
+  if (!message.toLowerCase().startsWith(prefix)) return false;
   // Stripe may or may not end the message with a period, and the identifier
   // may itself end with one, so accept either form.
   const named = message.slice(prefix.length);
-  const id = identifier.toLowerCase();
-  return named === id || named === `${id}.`;
+  return named === identifier || named === `${identifier}.`;
 }
 
 type Classified =
@@ -230,19 +232,14 @@ function classify(err: unknown, identifier: string): Classified {
 
 const IDEMPOTENCY_PREFIX = "context-kit-billing:meter:";
 
-/** The idempotency key of one attempt to send a row. */
-function idempotencyKey(sourceId: string, attempt: number): string {
-  return `${IDEMPOTENCY_PREFIX}${sourceId}:${attempt}`;
+/** The idempotency key of one attempt to send a row. Never the same twice. */
+function idempotencyKey(sourceId: string): string {
+  return `${IDEMPOTENCY_PREFIX}${sourceId}:${crypto.randomUUID()}`;
 }
 
 /** The source id inside an idempotency key made by this package, or null for any other string. */
 export function sourceIdFromIdempotencyKey(key: string): string | null {
-  return key.startsWith(IDEMPOTENCY_PREFIX) ? key.slice(IDEMPOTENCY_PREFIX.length).replace(/:\d+$/, "") : null;
-}
-
-/** Removes anything key-shaped from a Stripe message before it is stored or thrown. */
-export function redact(message: string): string {
-  return message.replace(/\b(sk|rk|pk)_(test|live)_[A-Za-z0-9*]+/g, "$1_$2_[redacted]").slice(0, 1000);
+  return key.startsWith(IDEMPOTENCY_PREFIX) ? key.slice(IDEMPOTENCY_PREFIX.length).replace(/:[0-9a-f-]{36}$/, "") : null;
 }
 
 /**
@@ -275,6 +272,7 @@ type SubscriptionRow = {
   customerId: string;
   start: Date | null;
   end: Date | null;
+  endedAt: Date | null;
   status: string;
   overagePriceId: string | null;
   interval: string | null;
@@ -305,14 +303,15 @@ async function reportOne(ctx: BillingContext, row: Row, leaseId: string, now: Da
       .where(eq(billingCustomer.subjectId, row.subjectId));
     cache.customers.set(row.subjectId, customer);
   }
-  if (!customer) {
-    await finish({ status: "failed", lastError: "no_customer" });
-    return { kind: "failed" };
-  }
-
   if (row.firstAttemptAt && now.getTime() - row.firstAttemptAt.getTime() >= RESEND_WINDOW_MS) {
     await finish({ status: "needs_review", lastError: row.lastError ?? "unsent past the resend window" });
     return { kind: "needsReview" };
+  }
+
+  if (!customer) {
+    // The mapping can arrive later, like the subscription below.
+    await finish({ lastError: "no_customer", attempts: row.attempts + 1, firstAttemptAt: row.firstAttemptAt ?? now });
+    return { kind: "retry" };
   }
 
   let subs = cache.subscriptions.get(row.subjectId);
@@ -322,6 +321,7 @@ async function reportOne(ctx: BillingContext, row: Row, leaseId: string, now: Da
       customerId: billingSubscription.stripeCustomerId,
       start: billingSubscription.currentPeriodStart,
       end: billingSubscription.currentPeriodEnd,
+      endedAt: billingSubscription.endedAt,
       status: billingSubscription.status,
       overagePriceId: billingSubscription.overagePriceId,
       interval: billingSubscription.billingInterval,
@@ -371,12 +371,19 @@ async function reportOne(ctx: BillingContext, row: Row, leaseId: string, now: Da
   let periodStart: Date;
   if (!live) {
     // An ended subscription bills its last period on a final invoice and nothing after it.
-    const endedAt = sub.end ?? sub.start;
+    const cutShort = sub.endedAt !== null && sub.end !== null && sub.endedAt < sub.end;
+    const endedAt = cutShort ? sub.endedAt! : (sub.end ?? sub.start);
     if (row.occurredAt >= endedAt) {
       await finish({ status: "failed", lastError: "no_active_subscription" });
       return { kind: "failed" };
     }
-    periodStart = endedAt;
+    if (cutShort && row.occurredAt >= sub.start) {
+      // An immediate cancellation bills nothing for the period it cuts short,
+      // or billed it at that moment (invoice_now). Either way this row is too late.
+      await finish({ status: "failed", lastError: "canceled_without_final_invoice" });
+      return { kind: "failed" };
+    }
+    periodStart = cutShort ? sub.start : endedAt;
   } else {
     // If the stored period has already ended (its renewal not synced yet), the
     // next period began at `end`.
@@ -412,10 +419,10 @@ async function reportOne(ctx: BillingContext, row: Row, leaseId: string, now: Da
 
   try {
     // A fresh idempotency key per attempt: Stripe replays a key's saved result,
-    // including a 500, so one key would turn a single server error into a
-    // permanent one. Duplicates across attempts are refused by `identifier`.
+    // errors included, so one key would turn a server error or a meter that was
+    // inactive for a while into a permanent failure. Duplicates across attempts are refused by `identifier`.
     await ctx.stripe.billing.meterEvents.create(buildMeterEventParams(row, customer.id), {
-      idempotencyKey: idempotencyKey(row.sourceId, attempts),
+      idempotencyKey: idempotencyKey(row.sourceId),
     });
   } catch (err) {
     const c = classify(err, row.sourceId);
@@ -434,13 +441,21 @@ async function reportOne(ctx: BillingContext, row: Row, leaseId: string, now: Da
       return { kind: "failed" };
     }
     // Stripe refused the request before doing anything, so this attempt does
-    // not count toward the resend window.
-    await finish({ attempts: row.attempts, firstAttemptAt: row.firstAttemptAt, lastError: `${c.reason}: ${message}` });
+    // not count toward the resend window. A bad key, permission or meter fails
+    // every row, so the run stops. An error the package does not know may be
+    // about this row only: it counts as an attempt, so the row yields to newer
+    // ones, and the run goes on.
+    const stopAll = c.reason !== "unexpected";
+    await finish({
+      attempts: stopAll ? row.attempts : attempts,
+      firstAttemptAt: row.firstAttemptAt,
+      lastError: `${c.reason}: ${message}`,
+    });
     return {
       kind: "blocked",
       reason: c.reason,
       message,
-      stopAll: true,
+      stopAll,
       ...(e?.statusCode ? { statusCode: e.statusCode } : {}),
       ...(e?.code ? { stripeCode: e.code } : {}),
     };

@@ -73,6 +73,8 @@ export interface SubscriptionSpec {
   openInvoicesFinalizedAt?: number[];
   /** paid_at of invoices the subscription has paid. */
   paidInvoicesPaidAt?: number[];
+  /** When the subscription ended. */
+  endedAt?: number | null;
   /** Status of the latest invoice. Default "open". */
   latestInvoiceStatus?: "draft" | "open" | "paid";
   livemode?: boolean;
@@ -275,6 +277,7 @@ export class FakeStripe {
       metadata: spec.metadata ?? {},
       cancel_at: spec.cancelAt ?? null,
       trial_end: spec.trialEnd ?? null,
+      ended_at: spec.endedAt ?? null,
       livemode: spec.livemode ?? false,
       billing_mode: { type: "flexible", flexible: { proration_discounts: "included" } },
       items: { object: "list", data: items, has_more: false, url: `/v1/subscription_items?subscription=${spec.id}` },
@@ -300,7 +303,7 @@ export class FakeStripe {
 
   putCustomer(id: string, metadata: Record<string, string> = {}): Json {
     const customer = clone(customerFixture) as Json;
-    Object.assign(customer, { id, metadata, livemode: false });
+    Object.assign(customer, { id, metadata, livemode: false, created: Math.floor(Date.now() / 1000) });
     this.customers.set(id, customer);
     return customer;
   }
@@ -420,7 +423,8 @@ export class FakeStripe {
       return [200, cs];
     }
     if (method === "GET" && path === "/v1/customers") {
-      return [200, paginate([...this.customers.values()], params, path)];
+      const since = Number((params.created as Json | undefined)?.gte ?? 0);
+      return [200, paginate([...this.customers.values()].filter((c) => Number(c.created) >= since), params, path)];
     }
     if (method === "GET" && (m = path.match(/^\/v1\/checkout\/sessions\/([^/]+)$/))) {
       const cs = this.checkoutSessions.get(m[1]!);
@@ -530,6 +534,7 @@ export class FakeStripe {
       const data = [...this.invoices.values()]
         .filter(
           (inv) =>
+            (!params.customer || inv.customer === params.customer) &&
             (!params.subscription || ((inv.parent as Json)?.subscription_details as Json)?.subscription === params.subscription) &&
             (!params.status || inv.status === params.status)
         )

@@ -1,18 +1,38 @@
-import { computeOverage } from "@context-kit/billing"
+import { computeOverage, type Entitlement } from "@context-kit/billing"
 import { and, eq, gte, lt, ne, sql, sum } from "drizzle-orm"
 import { db } from "@/db"
 import { usageRecords } from "@/db/schema"
 import { getBilling } from "@/lib/billing"
 
-export async function recordUsage(run: typeof usageRecords.$inferInsert) {
+/** Credits an account has used in the UTC calendar month of `at`, leaving out one run if given. */
+export async function creditsUsed(accountId: number, at: Date, exceptRunId = "", tx: Pick<typeof db, "select"> = db) {
+  const monthStart = new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), 1))
+  const monthEnd = new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth() + 1, 1))
+  const [month] = await tx
+    .select({ credits: sum(usageRecords.credits) })
+    .from(usageRecords)
+    .where(
+      and(
+        eq(usageRecords.accountId, accountId),
+        gte(usageRecords.receivedAt, monthStart),
+        lt(usageRecords.receivedAt, monthEnd),
+        ne(usageRecords.runId, exceptRunId)
+      )
+    )
+  return Number(month?.credits ?? 0)
+}
+
+/** `admitted` is the entitlement from when the run was let in. Store it with the run. */
+export async function recordUsage(
+  run: typeof usageRecords.$inferInsert,
+  admitted: Pick<Entitlement, "paid" | "includedUnits">
+) {
   const billing = getBilling()
   const subjectId = String(run.accountId)
   // Before the transaction, so it does not need a second connection while holding one.
-  const { paid, includedUnits } = await billing.getEntitlement(subjectId)
-
-  const at = run.receivedAt
-  const monthStart = new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), 1))
-  const monthEnd = new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth() + 1, 1))
+  const current = await billing.getEntitlement(subjectId)
+  // The plan can end while a run is working. The run is still billed under the plan that let it in.
+  const { paid, includedUnits } = current.paid ? current : admitted
 
   await db.transaction(async (tx) => {
     // One run at a time per account, so two concurrent runs cannot read the same total.
@@ -20,19 +40,8 @@ export async function recordUsage(run: typeof usageRecords.$inferInsert) {
     const inserted = await tx.insert(usageRecords).values(run).onConflictDoNothing().returning()
     if (inserted.length === 0) return // this run is already recorded
 
-    const [month] = await tx
-      .select({ credits: sum(usageRecords.credits) })
-      .from(usageRecords)
-      .where(
-        and(
-          eq(usageRecords.accountId, run.accountId),
-          gte(usageRecords.receivedAt, monthStart),
-          lt(usageRecords.receivedAt, monthEnd),
-          ne(usageRecords.runId, run.runId)
-        )
-      )
-    const usedBefore = Number(month?.credits ?? 0)
+    const usedBefore = await creditsUsed(run.accountId, run.receivedAt, run.runId, tx)
     const overage = paid ? computeOverage({ includedUnits, usedBefore, units: run.credits }) : 0
-    await billing.enqueueUsage({ sourceId: run.runId, subjectId, value: overage, occurredAt: at }, tx)
+    await billing.enqueueUsage({ sourceId: run.runId, subjectId, value: overage, occurredAt: run.receivedAt }, tx)
   })
 }

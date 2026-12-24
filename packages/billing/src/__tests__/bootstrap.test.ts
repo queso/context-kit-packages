@@ -189,4 +189,21 @@ describe("bootstrapCatalog", () => {
     expect(fake.requests.filter((r) => r.method === "POST")).toHaveLength(0);
     expect(fake.meters.size).toBe(0);
   });
+
+  test("an existing overage price that is not metered is refused, also before the meter exists", async () => {
+    fake.addPrice({ id: "price_over", lookupKey: "test_credit_overage", usageType: "licensed" });
+    await expect(bootstrapCatalog(fake.client(), testConfig, catalog)).rejects.toThrow(/price_over.*meter none/);
+    expect(fake.requests.filter((r) => r.method === "POST")).toHaveLength(0);
+  });
+
+  test.each([
+    ["plan amount", (c: Catalog) => ({ ...c, plans: { ...c.plans, pro: { productName: "Test Pro", unitAmount: 3900 } } }), /test_pro_monthly.*2900 usd.*3900 usd/],
+    ["overage amount", (c: Catalog) => ({ ...c, overage: { ...c.overage, unitAmount: 15 } }), /test_credit_overage.*12 usd.*15 usd/],
+    ["currency", (c: Catalog) => ({ ...c, currency: "eur" }), /usd.*eur/],
+  ])("a changed %s is refused, since an existing price is never changed", async (_name, change, message) => {
+    await bootstrapCatalog(fake.client(), testConfig, catalog);
+    fake.requests.length = 0;
+    await expect(bootstrapCatalog(fake.client(), testConfig, change(catalog))).rejects.toThrow(message);
+    expect(fake.requests.filter((r) => r.method === "POST")).toHaveLength(0);
+  });
 });

@@ -1,6 +1,6 @@
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 import { eq } from "drizzle-orm";
-import { reconcile } from "../reconcile";
+import { reconcile, ReconcileError } from "../reconcile";
 import { billingCustomer, billingSubscription } from "../schema/postgres";
 import { createTestDb } from "./helpers/db";
 import { FakeStripe } from "./helpers/fake-stripe";
@@ -82,6 +82,24 @@ describe("reconcile", () => {
 
     await expect(reconcile(ctx)).rejects.toBeDefined();
     expect(await ctx.db.select().from(billingSubscription)).toHaveLength(1);
+  });
+
+  test("one customer that fails does not stop the ones after it, and the run still reports it", async () => {
+    for (const n of ["1", "2", "3"]) {
+      await ctx.db.insert(billingCustomer).values({ subjectId: n, stripeCustomerId: `cus_${n}`, livemode: false });
+      fake.putSubscription({ id: `sub_${n}`, customer: `cus_${n}`, status: "active", priceIds: ["price_pro"] });
+    }
+    fake.failNext((r) => r.path === "/v1/subscriptions" && r.params.customer === "cus_1", 400, 1, {
+      error: { type: "invalid_request_error", message: "No such customer: 'cus_1'" },
+    });
+
+    const error = await reconcile(ctx).catch((e) => e);
+
+    expect(error).toBeInstanceOf(ReconcileError);
+    expect(error.message).toContain("cus_1");
+    expect(error.summary).toMatchObject({ customers: 3, subscriptions: 2 });
+    expect(error.failures).toEqual([{ customerId: "cus_1", error: expect.any(Error) }]);
+    expect((await ctx.db.select().from(billingSubscription)).map((r) => r.subjectId).sort()).toEqual(["2", "3"]);
   });
 
   test("with repairCustomers, restores a lost mapping from the customer's subject_id metadata", async () => {

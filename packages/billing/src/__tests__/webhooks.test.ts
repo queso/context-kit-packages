@@ -139,6 +139,7 @@ describe("event processing", () => {
       customer: "cus_9",
       subscription: "sub_9",
       client_reference_id: "900",
+      metadata: { subject_id: "900" },
       livemode: false,
     };
 
@@ -159,6 +160,7 @@ describe("event processing", () => {
       customer,
       subscription: sub,
       client_reference_id: subject,
+      metadata: { subject_id: subject },
       livemode: false,
     });
 
@@ -295,5 +297,35 @@ describe("event processing", () => {
     const [ev] = await ctx.db.select().from(billingWebhookEvent);
     expect(ev?.lastError).toBe("subject_mismatch");
     expect(ev?.processedAt).toBeInstanceOf(Date);
+  });
+});
+
+describe("events that are not this app's", () => {
+  test("a Payment Link session cannot attach its customer to a subject through client_reference_id", async () => {
+    fake.putSubscription({ id: "sub_9", customer: "cus_attacker", status: "active", priceIds: ["price_pro"] });
+    const session = { ...structuredClone(checkoutSessionFixture), mode: "subscription", customer: "cus_attacker", subscription: "sub_9", client_reference_id: "900", metadata: {} };
+    const res = await handle(await signedRequest(event("checkout.session.completed", session)));
+    expect(res.status).toBe(500);
+    expect(await ctx.db.select().from(billingCustomer)).toEqual([]);
+    expect(await ctx.db.select().from(billingSubscription)).toEqual([]);
+  });
+
+  test("an event of the other Stripe mode answers 500 and is not stored, so it can be redelivered after the key is fixed", async () => {
+    const live = createWebhookHandler({ ...ctx, livemode: true }, { secret: SECRET });
+    fake.putSubscription({ id: "sub_1", customer: "cus_1", status: "active", priceIds: ["price_pro"], metadata: { subject_id: "1" } });
+    const payload = { ...event("customer.subscription.updated", subscriptionObject("sub_1", "test_pro_monthly")), livemode: false };
+    expect((await live(await signedRequest(payload))).status).toBe(500);
+    expect(await ctx.db.select().from(billingWebhookEvent)).toEqual([]);
+    const test = createWebhookHandler({ ...ctx, livemode: false }, { secret: SECRET });
+    expect((await test(await signedRequest(payload))).status).toBe(200);
+    expect(await ctx.db.select().from(billingSubscription)).toHaveLength(1);
+  });
+
+  test("a stored processing error carries no key", async () => {
+    fake.failNext((r) => r.path === "/v1/subscriptions/sub_1", 401, 1, { error: { type: "invalid_request_error", message: "Invalid API Key provided: sk_test_fake" } });
+    await handle(await signedRequest(event("customer.subscription.updated", subscriptionObject("sub_1", "test_pro_monthly"))));
+    const [row] = await ctx.db.select().from(billingWebhookEvent);
+    expect(row?.lastError).toContain("Invalid API Key");
+    expect(row?.lastError).not.toContain("sk_test_fake");
   });
 });

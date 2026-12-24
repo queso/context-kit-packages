@@ -2,7 +2,8 @@ import { and, eq, gt, inArray } from "drizzle-orm";
 import type Stripe from "stripe";
 import { billingUsageReport } from "./schema/postgres.js";
 import type { BillingDb } from "./types.js";
-import { redact, sourceIdFromIdempotencyKey } from "./usage.js";
+import { sourceIdFromIdempotencyKey } from "./usage.js";
+import { redact } from "./redact.js";
 
 /**
  * Stripe validates meter events after answering 200, and reports the invalid

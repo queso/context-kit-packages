@@ -4,6 +4,7 @@ import {
   completeCheckout,
   nextMonthStartUtc,
   AlreadySubscribedError,
+  UnpaidInvoiceError,
 } from "../checkout";
 import { UnknownPlanError } from "../config";
 import { billingCustomer, billingSubscription } from "../schema/postgres";
@@ -226,6 +227,62 @@ describe("createCheckoutSession", () => {
       syncedAt: NOW,
     });
     await expect(createCheckoutSession(ctx, input)).resolves.toHaveProperty("url");
+  });
+});
+
+describe("createCheckoutSession: a second subscription or an unpaid invoice", () => {
+  const input = { subjectId: "100", plan: "pro", successUrl: "https://app.test/s", cancelUrl: "https://app.test/c" };
+  const customerId = async () => (await ctx.db.select().from(billingCustomer))[0]!.stripeCustomerId;
+
+  test.each(["before the new session is created", "between listing the old session and expiring it"])(
+    "an older session completed %s leaves no second payable session",
+    async (when) => {
+      const first = await createCheckoutSession(ctx, input);
+      const customer = await customerId();
+      const listing = when.startsWith("between");
+      fake.afterHandling = async (r) => {
+        const now = listing ? r.method === "GET" && r.path === "/v1/checkout/sessions" : r.method === "GET" && r.path === "/v1/subscriptions";
+        if (!now) return;
+        fake.afterHandling = undefined;
+        fake.putSubscription({ id: "sub_first", customer, status: "active", priceIds: ["price_pro", "price_over"] });
+        fake.completeCheckoutSession(first.id, "sub_first");
+      };
+
+      await expect(createCheckoutSession(ctx, input)).rejects.toBeInstanceOf(AlreadySubscribedError);
+
+      expect([...fake.checkoutSessions.values()].map((s) => s.status)).toEqual(["complete", "expired"]);
+    }
+  );
+
+  test("a customer with an unpaid invoice is sent to pay it instead of starting over", async () => {
+    await createCheckoutSession(ctx, input);
+    const customer = await customerId();
+    fake.putSubscription({ id: "sub_old", customer, status: "canceled", priceIds: ["price_pro"], openInvoicesFinalizedAt: [1_767_225_600] });
+    const [invoice] = fake.invoices.values();
+    Object.assign(invoice!, { amount_remaining: 4100, currency: "usd", hosted_invoice_url: "https://invoice.stripe.com/i/old" });
+    const before = checkoutCreates().length;
+
+    const error = await createCheckoutSession(ctx, input).catch((e) => e);
+
+    expect(error).toBeInstanceOf(UnpaidInvoiceError);
+    expect(error).toMatchObject({ subjectId: "100", invoiceId: "in_sub_old_open0", amountDue: 4100, currency: "usd", url: "https://invoice.stripe.com/i/old" });
+    expect(checkoutCreates()).toHaveLength(before);
+
+    // Nothing left to pay, or another customer's invoice, does not stop a Checkout.
+    Object.assign(invoice!, { amount_remaining: 0 });
+    fake.invoices.set("in_other", { ...invoice!, id: "in_other", customer: "cus_other", amount_remaining: 500 });
+    expect((await createCheckoutSession(ctx, input)).url).toStartWith("https://checkout.stripe.com/");
+  });
+
+  test("a Checkout that fails keeps the customer mapping, so a retry days later does not make a second customer", async () => {
+    fake.failNext((r) => r.method === "POST" && r.path === "/v1/checkout/sessions", 500);
+    await expect(createCheckoutSession(ctx, input)).rejects.toBeDefined();
+    expect(await ctx.db.select().from(billingCustomer)).toHaveLength(1);
+  });
+
+  test("the session names its subject in metadata, which a Payment Link URL cannot set", async () => {
+    await createCheckoutSession(ctx, input);
+    expect(checkoutCreates()[0]?.params.metadata).toEqual({ subject_id: "100" });
   });
 });
 

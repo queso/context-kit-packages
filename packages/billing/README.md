@@ -6,7 +6,7 @@ The design, with the Stripe documentation it relies on, is in [issue #7](https:/
 
 ## Model
 
-- **Subject.** The package bills a *subject*: an opaque string id the app chooses for whatever pays (a team, an org, a GitHub account). It has no notion of users. Deciding whether the signed-in person may act for a subject is the app's job, inside every Server Action.
+- **Subject.** The package bills a *subject*: an opaque string id (printable ASCII) the app chooses for whatever pays (a team, an org, a GitHub account). It has no notion of users. Deciding whether the signed-in person may act for a subject is the app's job, inside every Server Action.
 - **Plans.** Stripe holds products and amounts. The app's config maps each plan to a price `lookup_key` and the units it includes per period.
 - **Overage.** One metered per-unit price, shared by every plan, fed by a Billing Meter. The app decides how much of each usage record is above the allowance (`computeOverage`) and enqueues it; a reporter sends it to Stripe.
 - **State.** Webhooks never apply their payload. Each event names an object; the package fetches it from Stripe and replaces the stored row, so repeated and out-of-order deliveries converge on Stripe's current state. Fetch and store for one subscription run under a Postgres advisory lock keyed on its id, so two concurrent deliveries cannot leave the older state stored.
@@ -18,7 +18,7 @@ Stripe API version: `2026-12-16.endive`, pinned to match stripe-node 23.4.0.
 
 Follow the steps in order. The code is the app in [`e2e/billing-app`](https://github.com/queso/context-kit-packages/tree/main/e2e/billing-app), which CI installs, migrates, typechecks, builds and runs with Next.js 16.4.6, TypeScript 7.0, Drizzle 0.45.3 and Postgres. Its subject is an account in the app's `accounts` table.
 
-You need Next.js with the App Router, Postgres, Drizzle, and a Stripe sandbox. The account owner's part is listed in [What the account owner creates in Stripe](#what-the-account-owner-creates-in-stripe).
+You need Next.js with the App Router, Postgres, Drizzle, and a Stripe sandbox. **Use one Stripe account per app.** Subject ids, plan keys and meter identifiers carry no app name, so two apps in one account can attach each other's subscriptions. The account owner's part is listed in [What the account owner creates in Stripe](#what-the-account-owner-creates-in-stripe).
 
 ### Step 1. Install
 
@@ -89,7 +89,7 @@ export function getBilling(): Billing {
       fallbackPlan: null,
       overage: { priceLookupKey: "okm_credit_overage", meterEventName: "okm_credits" },
       gracePeriodDays: 7,
-      invoiceGraceHours: 24,
+      invoiceGraceHours: 23, // an hour less than the setting in Stripe, see step 12
     },
   })
   return instance
@@ -137,7 +137,7 @@ Run it once per sandbox and once in live mode, with a key that has the bootstrap
 STRIPE_SECRET_KEY=rk_test_... bun scripts/stripe-bootstrap.ts
 ```
 
-It creates the meter, the products, the prices and the Customer Portal configuration. It finds existing ones by event name, lookup key and metadata, so running it again creates nothing.
+It creates the meter, the products, the prices and the Customer Portal configuration. It finds existing ones by event name, lookup key and metadata, so running it again creates nothing. If an amount in the script differs from the price in Stripe, it stops: see [Price changes](#price-changes).
 
 ### Step 6. Receive webhooks
 
@@ -152,7 +152,7 @@ export async function POST(request: Request) {
 
 The handler reads the raw body with `request.text()`, as signature verification requires. Do not put sign-in checks in front of this route.
 
-In Stripe, create two webhook destinations (Workbench, Webhooks). Both send to `https://<your app>/api/billing/webhook`. Each has its own signing secret.
+In Stripe, create two webhook destinations (Workbench, Webhooks). Both send to `https://<your app>/api/billing/webhook`. Each has its own signing secret. When `STRIPE_SECRET_KEY` is of the other mode (sandbox or live), the route answers 500, so Stripe sends the event again after the key is fixed.
 
 **Destination 1**, for `STRIPE_WEBHOOK_SECRET`: payload style *Snapshot*, API version `2026-12-16.endive`, with exactly these events:
 
@@ -185,10 +185,11 @@ A Server Action can be called by a direct POST, so each one checks that the sign
 // app/billing/actions.ts
 "use server"
 
-import { AlreadySubscribedError, PlanChangeError } from "@context-kit/billing"
+import { AlreadySubscribedError, PlanChangeError, UnpaidInvoiceError } from "@context-kit/billing"
 import { redirect } from "next/navigation"
 import { requireAccountAdmin } from "@/lib/auth" // your own check
 import { getBilling } from "@/lib/billing"
+import { creditsUsed } from "@/lib/usage"
 
 const billingUrl = (accountId: number) => `${process.env.SITE_URL}/billing/${accountId}`
 
@@ -205,8 +206,10 @@ export async function startCheckout(formData: FormData) {
     })
     target = session.url
   } catch (error) {
-    if (!(error instanceof AlreadySubscribedError)) throw error
-    target = `${billingUrl(account.id)}?notice=already_subscribed`
+    if (error instanceof AlreadySubscribedError) target = `${billingUrl(account.id)}?notice=already_subscribed`
+    // Left over from a subscription that ended unpaid. It is paid on Stripe's invoice page.
+    else if (error instanceof UnpaidInvoiceError) target = error.url ?? `${billingUrl(account.id)}?notice=unpaid_invoice`
+    else throw error
   }
   redirect(target)
 }
@@ -222,9 +225,20 @@ export async function openPortal(formData: FormData) {
 
 export async function changePlan(formData: FormData) {
   const account = await requireAccountAdmin(formData.get("accountId"))
+  const billing = getBilling()
+  const subjectId = String(account.id)
+  const plan = String(formData.get("plan"))
+
+  // A downgrade gives money back for the days left, so it must not follow use of the larger allowance.
+  const allowance = billing.config.plans[plan]?.includedUnits
+  const { includedUnits } = await billing.getEntitlement(subjectId)
+  if (allowance !== undefined && allowance < includedUnits && (await creditsUsed(account.id, new Date())) > allowance) {
+    redirect(`${billingUrl(account.id)}?notice=downgrade_after_use`)
+  }
+
   let notice = "plan_changed"
   try {
-    await getBilling().changePlan({ subjectId: String(account.id), plan: String(formData.get("plan")) })
+    await billing.changePlan({ subjectId, plan })
   } catch (error) {
     if (!(error instanceof PlanChangeError)) throw error
     notice = error.reason
@@ -232,6 +246,8 @@ export async function changePlan(formData: FormData) {
   redirect(`${billingUrl(account.id)}?notice=${notice}`)
 }
 ```
+
+`changePlan` refuses a downgrade once the account has used more than the smaller plan includes. Without that check, a customer can move to the largest plan for an hour, use its whole allowance, and move back for a few cents. The package itself allows every downgrade, because only the app knows the usage.
 
 `requireAccountAdmin` is your own function. It returns the account, or stops the request when the visitor is not signed in or is not an admin of it.
 
@@ -363,6 +379,8 @@ if (entitlement.plan === null) return deny("Choose a plan to run reviews", entit
 // entitlement.includedUnits is the allowance of the plan
 ```
 
+Store `paid` and `includedUnits` with the run, for step 10. The plan can end while the run is working, and the run is still billed under the plan that let it in.
+
 A spending cap and any trial or launch grant live in the app, next to this check. The rules are in [Which plan applies](#which-plan-applies).
 
 ### Step 10. Record usage and report overage
@@ -371,21 +389,41 @@ Enqueue the overage in the transaction that writes your own usage record, so bot
 
 ```ts
 // lib/usage.ts
-import { computeOverage } from "@context-kit/billing"
+import { computeOverage, type Entitlement } from "@context-kit/billing"
 import { and, eq, gte, lt, ne, sql, sum } from "drizzle-orm"
 import { db } from "@/db"
 import { usageRecords } from "@/db/schema"
 import { getBilling } from "@/lib/billing"
 
-export async function recordUsage(run: typeof usageRecords.$inferInsert) {
+/** Credits an account has used in the UTC calendar month of `at`, leaving out one run if given. */
+export async function creditsUsed(accountId: number, at: Date, exceptRunId = "", tx: Pick<typeof db, "select"> = db) {
+  const monthStart = new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), 1))
+  const monthEnd = new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth() + 1, 1))
+  const [month] = await tx
+    .select({ credits: sum(usageRecords.credits) })
+    .from(usageRecords)
+    .where(
+      and(
+        eq(usageRecords.accountId, accountId),
+        gte(usageRecords.receivedAt, monthStart),
+        lt(usageRecords.receivedAt, monthEnd),
+        ne(usageRecords.runId, exceptRunId)
+      )
+    )
+  return Number(month?.credits ?? 0)
+}
+
+/** `admitted` is the entitlement from when the run was let in. Store it with the run. */
+export async function recordUsage(
+  run: typeof usageRecords.$inferInsert,
+  admitted: Pick<Entitlement, "paid" | "includedUnits">
+) {
   const billing = getBilling()
   const subjectId = String(run.accountId)
   // Before the transaction, so it does not need a second connection while holding one.
-  const { paid, includedUnits } = await billing.getEntitlement(subjectId)
-
-  const at = run.receivedAt
-  const monthStart = new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), 1))
-  const monthEnd = new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth() + 1, 1))
+  const current = await billing.getEntitlement(subjectId)
+  // The plan can end while a run is working. The run is still billed under the plan that let it in.
+  const { paid, includedUnits } = current.paid ? current : admitted
 
   await db.transaction(async (tx) => {
     // One run at a time per account, so two concurrent runs cannot read the same total.
@@ -393,20 +431,9 @@ export async function recordUsage(run: typeof usageRecords.$inferInsert) {
     const inserted = await tx.insert(usageRecords).values(run).onConflictDoNothing().returning()
     if (inserted.length === 0) return // this run is already recorded
 
-    const [month] = await tx
-      .select({ credits: sum(usageRecords.credits) })
-      .from(usageRecords)
-      .where(
-        and(
-          eq(usageRecords.accountId, run.accountId),
-          gte(usageRecords.receivedAt, monthStart),
-          lt(usageRecords.receivedAt, monthEnd),
-          ne(usageRecords.runId, run.runId)
-        )
-      )
-    const usedBefore = Number(month?.credits ?? 0)
+    const usedBefore = await creditsUsed(run.accountId, run.receivedAt, run.runId, tx)
     const overage = paid ? computeOverage({ includedUnits, usedBefore, units: run.credits }) : 0
-    await billing.enqueueUsage({ sourceId: run.runId, subjectId, value: overage, occurredAt: at }, tx)
+    await billing.enqueueUsage({ sourceId: run.runId, subjectId, value: overage, occurredAt: run.receivedAt }, tx)
   })
 }
 ```
@@ -414,7 +441,8 @@ export async function recordUsage(run: typeof usageRecords.$inferInsert) {
 - `usageRecords` is the app's own ledger table, with one row per run and the run id as primary key.
 - The month is the UTC calendar month, which is Stripe's billing period for subscriptions this package creates.
 - Credits paid for by a trial or launch grant are not part of the plan's allowance. Leave them out of both `usedBefore` and `units`.
-- `sourceId` must be unique across all subjects. An id that a customer can choose needs the subject in front of it.
+- `sourceId` must be unique across all subjects, printable ASCII, and at most 100 characters. An id that a customer can choose needs the subject in front of it.
+- The first month is prorated in price but not in allowance: a customer who subscribes on the 31st pays for one day and gets the whole month's credits. To change that, lower `includedUnits` for the month of `currentPeriodStart` in your own code, both here and in step 9.
 
 Then send what is enqueued. Call this route every minute from your scheduler (Vercel Cron, a Kubernetes CronJob, or any other that can send a header) with `Authorization: Bearer <CRON_SECRET>`:
 
@@ -442,14 +470,16 @@ Add a second route, `app/api/cron/billing-reconcile/route.ts`, that is the same 
 return Response.json(await getBilling().reconcile())
 ```
 
-Run it once a night. It fetches every customer's subscriptions again and replaces the stored rows, which repairs anything a lost webhook left behind.
+Run it once a night. It fetches every customer's subscriptions again and replaces the stored rows, which repairs anything a lost webhook left behind. A customer that fails does not stop the others. The run then ends with a `ReconcileError` that names it.
 
 Alert on usage that was not billed, for example from the same job:
 
 ```sql
 select source_id, last_error from billing_usage_report where status in ('failed', 'needs_review', 'late');
-select stripe_event_id, last_error from billing_webhook_event where type like 'v1.billing.meter.%' and last_error is not null;
+select stripe_event_id, type, last_error from billing_webhook_event where last_error is not null;
 ```
+
+In the second query, `subject_mismatch` means that someone may be paying for a plan they do not have. `resource_missing` is an object deleted in Stripe.
 
 ### Step 12. Check the Stripe settings
 
@@ -457,8 +487,8 @@ These are account settings that Stripe's API does not cover, so they are set by 
 
 | Setting | Where | Value |
 |---------|-------|-------|
-| Invoice finalization grace period | [Settings, Billing, Invoices](https://dashboard.stripe.com/settings/billing/invoice): "Invoice finalization grace period", edit the "Account default" row | 24 hours, the same as `invoiceGraceHours`. Stripe's default is 1 hour and the maximum is 72. Usage reported after an invoice finalizes is never billed |
-| After the last failed retry | [Billing, Revenue recovery, Retries](https://dashboard.stripe.com/revenue_recovery/retries) | Cancel the subscription. The customer can then go through Checkout again. The package also handles "mark unpaid" and "leave past due" |
+| Invoice finalization grace period | [Settings, Billing, Invoices](https://dashboard.stripe.com/settings/billing/invoice): "Invoice finalization grace period", edit the "Account default" row | 24 hours. Stripe's default is 1 hour and the maximum is 72. Usage reported after an invoice finalizes is never billed. `invoiceGraceHours` in the config is one hour less, because Stripe processes usage after accepting it |
+| After the last failed retry | [Billing, Revenue recovery, Retries](https://dashboard.stripe.com/revenue_recovery/retries) | Cancel the subscription. The customer can then go through Checkout again, after paying the open invoice: `createCheckoutSession` throws `UnpaidInvoiceError` until it is paid or voided. The overage of the month in which Stripe cancels is lost, see [Immediate cancellation](#immediate-cancellation). "Mark unpaid" keeps that overage on draft invoices, which someone then has to finalize by hand. The package handles both, and "leave past due" |
 | Limit customers to one subscription | [Settings, Checkout](https://dashboard.stripe.com/settings/checkout#subscriptions) | On. It is a second guard next to the package's own. Stripe sends such a customer to the login link of the *default* portal, so that link has to be active ([docs](https://docs.stripe.com/payments/checkout/limit-subscriptions)) |
 
 `gracePeriodDays` in the config decides when an overdue subject loses the plan. Keep it no longer than Stripe's retry schedule, since a canceled subscription ends the plan at once.
@@ -504,6 +534,7 @@ The table follows from the API calls the package makes. It has not been checked 
 - Subscriptions renew on the 1st of each month at 00:00 UTC (`anchorToMonthStart`, default true), so Stripe's billing period matches a calendar-month usage ledger. The package sets `subscription_data.billing_cycle_anchor_config` (day 1, 00:00 UTC) and Stripe computes the anchor when the subscription is created, including around short months. The first invoice is prorated.
 - `createCheckoutSession` throws `AlreadySubscribedError` when the subject has a subscription that is not canceled, and expires the subject's other open Checkout Sessions, so a subject has one open session at a time.
 - `ensureCustomer` creates the Stripe customer with only its subject metadata, then applies `name` and `email` with an update.
+- It throws `UnpaidInvoiceError` when the customer has an open invoice with an amount due. `err.url` is Stripe's payment page for it. Void the invoice in Stripe to let the customer subscribe without paying it.
 - `completeCheckout` throws when the session belongs to another subject, and returns null while the session is still open.
 
 ## Plan changes
@@ -519,7 +550,7 @@ const { synced } = await billing.changePlan({ subjectId, plan: "team" });
 
 - Upgrades and downgrades both apply at once. The unused time on the old plan is credited and the rest of the period on the new plan is charged, both on the next invoice (`proration_behavior: create_prorations`). A customer who upgrades is therefore not charged on the spot.
 - Only the plan's item changes. The metered overage item and the renewal date stay as they are.
-- **Usage already recorded is not re-rated.** Overage enqueued before an upgrade is still billed, also when the new plan would have included it. After a downgrade, units used before it are not billed again, but every unit after it counts against the smaller allowance.
+- **Usage already recorded is not re-rated.** Overage enqueued before an upgrade is still billed, also when the new plan would have included it. After a downgrade, units used before it are not billed again, but every unit after it counts against the smaller allowance. The fee is prorated by time and the allowance is not, so an app should refuse a downgrade below what is already used, as step 7 does.
 - `prorationAmount` is before tax, in cents, and negative for a downgrade. Stripe prorates by the second, so the billed amount can differ from the preview by a few cents.
 - A refused change throws `PlanChangeError` and changes nothing. `err.reason` is `unknown_plan`, `current_plan`, `no_active_subscription` (`err.status` says what the subscription is, for example `past_due`), or `unsupported_subscription` (several active subscriptions, a second licensed item, a subscription schedule, or a price with another interval).
 - A `past_due` subject has to pay first. A proration assumes the open invoice will be paid, so a downgrade would credit time that was never paid for.
@@ -534,7 +565,7 @@ Stripe's Dashboard edits only the account's default portal configuration, so cha
 
 ## Price changes
 
-Create the new price with `transfer_lookup_key: true` and `metadata.plan_key` set to the plan. New checkouts use it at once; existing subscribers keep their price until you migrate them. The plan key in metadata keeps old prices recognisable.
+Create the new price with `transfer_lookup_key: true` and `metadata.plan_key` set to the plan. New checkouts use it at once; existing subscribers keep their price until you migrate them. The plan key in metadata keeps old prices recognisable. Then put the new amount in the bootstrap script. `bootstrapCatalog` never changes a price, and throws when the catalog and Stripe disagree.
 
 ## Tax
 
@@ -554,7 +585,7 @@ It reads only the local tables, never Stripe. Rules:
 | Subscription status | Plan |
 |---------------------|--------|
 | `active`, `trialing` | the paid plan |
-| `past_due` | the paid plan until `graceEndsAt` (oldest unpaid invoice finalized + `gracePeriodDays`; a renewal while past due does not restart it, and a payment since the stored date starts a new stretch), then the fallback plan |
+| `past_due` | the paid plan until `graceEndsAt` (oldest unpaid invoice finalized + `gracePeriodDays`; a renewal while past due does not restart it, and a paid later invoice starts a new stretch), then the fallback plan |
 | `unpaid`, `canceled`, `incomplete`, `incomplete_expired`, `paused`, none | the fallback plan |
 
 With `fallbackPlan: null` there is no fallback plan. The answer is then `{ plan: null, includedUnits: 0, paid: false, reason }`, and `reason` says why: `no_subscription`, `inactive`, `grace_expired`, or `unknown_plan` for a live subscription whose price is not in the config. The type is a union, so `if (ent.plan === null)` narrows to `NoPlanEntitlement`:
@@ -589,10 +620,26 @@ With Cache Components on, do not wrap `getEntitlement` in `"use cache"` without 
 - The meter event carries the source id as its `identifier`. A retry after a lost response is dropped by Stripe, which deduplicates identifiers for at least 24 hours. Each attempt uses a fresh idempotency key, because Stripe replays a key's saved result, including a 500.
 - Rows are claimed with a five-minute lease in one short statement (`FOR UPDATE SKIP LOCKED` inside an UPDATE), so concurrent reporters take disjoint rows. Stripe is called outside any transaction: no connection or row lock is held while Stripe answers. One send takes at most about 95 seconds (30-second timeout, 2 retries with backoff), well inside the lease. A reporter that loses its lease cannot overwrite the new holder's result.
 - If Stripe already holds the identifier (an earlier attempt reached Stripe and its response was lost), Stripe refuses the resend. The reporter recognises that refusal and marks the row `sent`. Stripe documents it for v2 as `400 duplicate_meter_event`; on v1 it was observed in test mode as an `invalid_request_error` with the message "An event already exists with identifier <id>.", which only counts when it names the identifier that was sent. The live suite asserts this against Stripe.
+- An error the package does not recognise leaves its row pending and does not stop the other rows. A bad key, a missing permission or a missing meter stops the run, since every row would fail.
 - A row is marked `failed` by a Stripe error only when the error is a validation error about that row's own data (for example a timestamp out of range). Timeouts, 409, 429 and 5xx leave it pending for the next run.
 - A row still unsent 20 hours after its first attempt becomes `needs_review` instead of being resent, since Stripe's dedup window may have passed.
 - Usage from a period whose invoice is already finalized becomes `late` and is not sent: Stripe would accept it without ever billing it.
-- Usage that arrives before the subject's subscription is synced stays pending. Usage after a canceled subscription's last period, or for a subscription without the overage price, is marked `failed`.
+- Usage that arrives before the subject's customer or subscription is synced stays pending, and becomes `needs_review` after 20 hours. Usage after a canceled subscription's last period, or for a subscription without the overage price, is marked `failed`.
+
+### Immediate cancellation
+
+When a subscription is canceled at once, in the Dashboard or by Stripe after the last failed retry, Stripe discards the metered usage of the current period unless the cancellation asks for a final invoice. Cancellation at the end of the period, which is what the portal offers, bills it normally.
+
+Rows not sent yet are marked `failed` with `canceled_without_final_invoice`. Rows sent before the cancellation stay `sent`, although Stripe did not bill them. This lists them:
+
+```sql
+select r.source_id, r.subject_id, r.value
+from billing_usage_report r join billing_subscription s on s.subject_id = r.subject_id
+where r.status = 'sent' and s.ended_at < s.current_period_end
+  and r.occurred_at >= s.current_period_start and r.occurred_at < s.ended_at;
+```
+
+To cancel at once and still bill the usage, choose the option to invoice now in Stripe.
 
 ### Errors Stripe reports later
 

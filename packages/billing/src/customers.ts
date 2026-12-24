@@ -6,6 +6,10 @@ import type { BillingContext, BillingDb } from "./types.js";
 const MAX_SUBJECT_ID_LENGTH = 200;
 // Unicode category Cc. These would reach error messages and the Stripe search query.
 const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/;
+/** Ids go into the Idempotency-Key header, and a header cannot carry other characters. */
+export const PRINTABLE_ASCII = /^[\x20-\x7e]*$/;
+/** How far back a customer from a failed create is looked for. Stripe keeps idempotency keys for at least 24 hours. */
+const CREATE_LOOKBACK_SECONDS = 7 * 86_400;
 
 export function assertSubjectId(subjectId: string): void {
   if (
@@ -16,6 +20,7 @@ export function assertSubjectId(subjectId: string): void {
   ) {
     throw new Error(`subjectId must be a non-empty string of at most ${MAX_SUBJECT_ID_LENGTH} characters, without control characters`);
   }
+  if (!PRINTABLE_ASCII.test(subjectId)) throw new Error("subjectId must be printable ASCII");
 }
 
 /** The Stripe customer id for a subject, or null if it has never been created. */
@@ -46,7 +51,8 @@ function duplicatesError(subjectId: string, ids: string[]): Error {
  * failed create would replay forever. Before giving up on the key, look for a
  * customer Stripe did create for this subject. Search can lag behind writes, so
  * an empty search is followed by a scan of the list API, which is
- * read-after-write consistent. Returns null only when the create provably did
+ * read-after-write consistent. The scan covers the last days only, so it does
+ * not grow with the account. Returns null only when the create provably did
  * not happen.
  */
 async function findCreatedCustomer(ctx: BillingContext, subjectId: string) {
@@ -55,7 +61,8 @@ async function findCreatedCustomer(ctx: BillingContext, subjectId: string) {
   let matches = found.data;
   if (matches.length === 0) {
     matches = [];
-    for await (const customer of ctx.stripe.customers.list({ limit: 100 })) {
+    const since = Math.floor(Date.now() / 1000) - CREATE_LOOKBACK_SECONDS;
+    for await (const customer of ctx.stripe.customers.list({ created: { gte: since }, limit: 100 })) {
       if (customer.metadata?.subject_id === subjectId) matches.push(customer);
     }
   }

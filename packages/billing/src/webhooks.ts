@@ -3,6 +3,7 @@ import type Stripe from "stripe";
 import { recordSessionCustomer } from "./checkout.js";
 import { applyMeterErrors, isMeterErrorNotification } from "./meter-errors.js";
 import { billingWebhookEvent } from "./schema/postgres.js";
+import { redact } from "./redact.js";
 import { syncSubscription, type SyncResult } from "./subscriptions.js";
 import type { BillingContext } from "./types.js";
 
@@ -122,10 +123,10 @@ async function markProcessed(ctx: BillingContext, eventId: string, note: string 
 
 /** Leaves the event unprocessed, so Stripe's retry runs it again. */
 async function recordFailure(ctx: BillingContext, eventId: string, err: unknown): Promise<void> {
-  const message = err instanceof Error ? err.message : String(err);
+  const message = redact(err instanceof Error ? err.message : String(err));
   await ctx.db
     .update(billingWebhookEvent)
-    .set({ lastError: message.slice(0, 1000) })
+    .set({ lastError: message })
     .where(eq(billingWebhookEvent.stripeEventId, eventId));
 }
 
@@ -241,14 +242,14 @@ export function createWebhookHandler(
   if (options.tolerance === 0) throw new Error("A tolerance of 0 disables Stripe's timestamp check");
 
   /** Verifies the request and returns the work to do, or null for a body or signature that is not valid. */
-  const verify = async (raw: string, signature: string): Promise<(() => Promise<EventOutcome>) | null> => {
+  const verify = async (raw: string, signature: string): Promise<{ livemode: boolean; run: () => Promise<EventOutcome> } | null> => {
     try {
       if (isThinEvent(raw)) {
         const notification = await ctx.stripe.parseEventNotificationAsync(raw, signature, options.meterErrorSecret!, options.tolerance);
-        return () => processEventNotification(ctx, notification);
+        return { livemode: notification.livemode, run: () => processEventNotification(ctx, notification) };
       }
       const event = await ctx.stripe.webhooks.constructEventAsync(raw, signature, options.secret, options.tolerance);
-      return () => processEvent(ctx, event);
+      return { livemode: event.livemode, run: () => processEvent(ctx, event) };
     } catch {
       return null;
     }
@@ -262,11 +263,16 @@ export function createWebhookHandler(
     if (!options.meterErrorSecret && isThinEvent(raw)) {
       return Response.json({ error: "thin event received, but meterErrorWebhookSecret is not set" }, { status: 400 });
     }
-    const process = await verify(raw, signature);
-    if (!process) return Response.json({ error: "invalid signature" }, { status: 400 });
+    const verified = await verify(raw, signature);
+    if (!verified) return Response.json({ error: "invalid signature" }, { status: 400 });
+    if (ctx.livemode !== undefined && verified.livemode !== ctx.livemode) {
+      // With a key of the other mode every lookup is a 404, which would be
+      // acknowledged as a deleted object. Refuse, so Stripe retries after the key is fixed.
+      return Response.json({ error: "the event and the Stripe key are not of the same mode (sandbox or live)" }, { status: 500 });
+    }
 
     try {
-      const outcome = await process();
+      const outcome = await verified.run();
       if (outcome === "unknown_subject") {
         return Response.json({ error: "subscription's subject is not known yet" }, { status: 500 });
       }
