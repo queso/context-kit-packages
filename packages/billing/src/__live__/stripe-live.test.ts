@@ -4,6 +4,8 @@ import type Stripe from "stripe";
 import { createStripeClient } from "../stripe-client";
 import { bootstrapCatalog, type Catalog } from "../bootstrap";
 import { createCheckoutSession } from "../checkout";
+import { ensureCustomer } from "../customers";
+import { createPortalSession } from "../portal";
 import { changePlan, previewPlanChange } from "../plan-change";
 import { syncSubscription } from "../subscriptions";
 import { getEntitlement } from "../entitlement";
@@ -155,7 +157,22 @@ describe.skipIf(!enabled)("live Stripe sandbox", () => {
     await prices();
     const again = await bootstrapCatalog(stripe(), config, catalog);
     expect(again.created).toEqual([]);
+    // Stripe returns the portal settings as they were sent, so a re-run has nothing to put back.
+    expect(again.updated).toEqual([]);
     expect(Object.keys(again.prices).sort()).toEqual(["fleet", "overage", "pro", "team"]);
+  }, LONG);
+
+  test("opens a portal session on the bootstrapped configuration", async () => {
+    const { portalConfigurationId } = await bootstrapCatalog(stripe(), config, catalog);
+    const ctx = await context();
+    const subjectId = `live-${runId}-portal`;
+    const customer = await ensureCustomer(ctx, subjectId);
+    cleanups.push(() => stripe().customers.del(customer));
+    const { url } = await createPortalSession(ctx, { subjectId, returnUrl: "https://example.com/billing" });
+    expect(url).toMatch(/^https:\/\/billing\.stripe\.com\//);
+    const configuration = await stripe().billingPortal.configurations.retrieve(portalConfigurationId);
+    expect(configuration.features.subscription_cancel).toMatchObject({ enabled: true, mode: "at_period_end" });
+    expect(configuration.features.subscription_update.enabled).toBe(false);
   }, LONG);
 
   test("creates a hosted Checkout Session with the plan and the metered overage price", async () => {

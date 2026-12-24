@@ -6,7 +6,8 @@ import { getEntitlement } from "./entitlement.js";
 import { syncSubscription } from "./subscriptions.js";
 import { createWebhookHandler, processEvent } from "./webhooks.js";
 import { enqueueUsage, reportPendingUsage, type UsageRecord } from "./usage.js";
-import { createCheckoutSession, completeCheckout, createPortalSession, type CheckoutInput } from "./checkout.js";
+import { createCheckoutSession, completeCheckout, type CheckoutInput } from "./checkout.js";
+import { createPortalSession } from "./portal.js";
 import { changePlan, previewPlanChange, type PlanChangeInput } from "./plan-change.js";
 import { reconcile } from "./reconcile.js";
 import type { BillingConfig, BillingContext, BillingDb } from "./types.js";
@@ -40,7 +41,6 @@ export {
 export {
   createCheckoutSession,
   completeCheckout,
-  createPortalSession,
   nextMonthStartUtc,
   resolvePricesByLookupKey,
   AlreadySubscribedError,
@@ -55,6 +55,7 @@ export {
   type PlanChangeRefusal,
   type PlanChangeResult,
 } from "./plan-change.js";
+export { createPortalSession, bootstrapPortal, type PortalSettings } from "./portal.js";
 export { reconcile, type ReconcileSummary } from "./reconcile.js";
 export { bootstrapCatalog, type Catalog, type BootstrapResult } from "./bootstrap.js";
 

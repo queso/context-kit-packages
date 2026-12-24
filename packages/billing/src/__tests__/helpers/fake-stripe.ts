@@ -6,6 +6,7 @@ import priceFixture from "../fixtures/stripe/price.json";
 import productFixture from "../fixtures/stripe/product.json";
 import invoiceFixture from "../fixtures/stripe/invoice.json";
 import checkoutSessionFixture from "../fixtures/stripe/checkout.session.json";
+import portalConfigurationFixture from "../fixtures/stripe/billing_portal.configuration.json";
 import portalSessionFixture from "../fixtures/stripe/billing_portal.session.json";
 import meterFixture from "../fixtures/stripe/billing.meter.json";
 import meterEventFixture from "../fixtures/stripe/billing.meter_event.json";
@@ -90,6 +91,7 @@ export class FakeStripe {
   readonly meterEvents: Json[] = [];
   readonly checkoutSessions = new Map<string, Json>();
   readonly invoices = new Map<string, Json>();
+  readonly portalConfigurations = new Map<string, Json>();
   /** Proration invoice items waiting for the next invoice, by subscription id. */
   readonly pendingProrations = new Map<string, Json[]>();
   /** Full v2 events, served at GET /v2/core/events/{id}. */
@@ -287,6 +289,13 @@ export class FakeStripe {
     const cs = this.checkoutSessions.get(sessionId);
     if (!cs) throw new Error(`fake stripe: unknown checkout session ${sessionId}`);
     Object.assign(cs, { status: "complete", payment_status: "paid", subscription: subscriptionId });
+  }
+
+  putPortalConfiguration(id: string, metadata: Record<string, string>, overrides: Json = {}): Json {
+    const configuration = clone(portalConfigurationFixture) as Json;
+    Object.assign(configuration, { id, metadata, is_default: false, active: true, ...overrides });
+    this.portalConfigurations.set(id, configuration);
+    return configuration;
   }
 
   putCustomer(id: string, metadata: Record<string, string> = {}): Json {
@@ -606,6 +615,20 @@ export class FakeStripe {
       this.checkoutSessions.set(id, session);
       return [200, session];
     }
+    if (path.startsWith("/v1/billing_portal/configurations")) {
+      const id = path.split("/")[4];
+      if (method === "GET") {
+        const data = [...this.portalConfigurations.values()].filter((c) => params.active === undefined || String(c.active) === params.active);
+        return [200, paginate(data, params, path)];
+      }
+      const configuration = id
+        ? this.portalConfigurations.get(id)
+        : this.putPortalConfiguration(nextId("bpc"), (params.metadata as Record<string, string>) ?? {});
+      if (!configuration) return notFound("configuration", id!);
+      const { metadata: _metadata, ...changes } = params;
+      mergeForm(configuration, changes);
+      return [200, configuration];
+    }
     if (method === "POST" && path === "/v1/billing_portal/sessions") {
       const session = clone(portalSessionFixture) as Json;
       Object.assign(session, {
@@ -617,6 +640,14 @@ export class FakeStripe {
       return [200, session];
     }
     return [404, { error: { type: "invalid_request_error", message: `fake stripe: no route for ${method} ${path}` } }];
+  }
+}
+
+/** Applies form parameters to an object field by field, turning "true" and "false" into booleans. */
+function mergeForm(target: Json, changes: Json): void {
+  for (const [key, value] of Object.entries(changes)) {
+    if (typeof value === "object" && value !== null && !Array.isArray(value)) mergeForm((target[key] ??= {}) as Json, value as Json);
+    else target[key] = value === "true" ? true : value === "false" ? false : value;
   }
 }
 

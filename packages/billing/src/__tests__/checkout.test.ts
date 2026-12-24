@@ -1,7 +1,6 @@
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 import {
   createCheckoutSession,
-  createPortalSession,
   completeCheckout,
   nextMonthStartUtc,
   AlreadySubscribedError,
@@ -267,28 +266,5 @@ describe("completeCheckout", () => {
       cancelUrl: "https://app.test/no",
     });
     await expect(completeCheckout(ctx, session.id, { subjectId: "999" })).rejects.toThrow(/another subject/);
-  });
-});
-
-describe("createPortalSession", () => {
-  test("opens the hosted portal for the subject's customer", async () => {
-    await ctx.db.insert(billingCustomer).values({ subjectId: "100", stripeCustomerId: "cus_100", livemode: false });
-    const session = await createPortalSession(ctx, { subjectId: "100", returnUrl: "https://app.test/billing" });
-    expect(session.url).toMatch(/^https:\/\/billing\.stripe\.com\//);
-    const req = fake.requests.find((r) => r.path === "/v1/billing_portal/sessions");
-    expect(req?.params).toEqual({ customer: "cus_100", return_url: "https://app.test/billing" });
-  });
-
-  test("passes a portal configuration id through", async () => {
-    await ctx.db.insert(billingCustomer).values({ subjectId: "100", stripeCustomerId: "cus_100", livemode: false });
-    await createPortalSession(ctx, { subjectId: "100", returnUrl: "https://app.test/b", configuration: "bpc_123" });
-    const req = fake.requests.find((r) => r.path === "/v1/billing_portal/sessions");
-    expect(req?.params.configuration).toBe("bpc_123");
-  });
-
-  test("refuses a subject that has never checked out", async () => {
-    await expect(
-      createPortalSession(ctx, { subjectId: "nobody", returnUrl: "https://app.test/b" })
-    ).rejects.toThrow(/no Stripe customer/);
   });
 });

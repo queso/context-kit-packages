@@ -1,5 +1,6 @@
 import type Stripe from "stripe";
 import { indexByLookupKey } from "./checkout.js";
+import { bootstrapPortal, type PortalSettings } from "./portal.js";
 import type { BillingConfig } from "./types.js";
 
 /** Amounts and names for the Stripe catalog. Amounts are in the currency's smallest unit (cents). */
@@ -8,14 +9,20 @@ export interface Catalog {
   /** One entry per paid plan in the config. */
   plans: Record<string, { productName: string; unitAmount: number }>;
   overage: { productName: string; unitAmount: number; meterDisplayName: string };
+  /** Texts and links on the Customer Portal. */
+  portal?: PortalSettings;
 }
 
 export interface BootstrapResult {
   meterId: string;
   /** Price id per paid plan key, plus `overage`. */
   prices: Record<string, string>;
+  /** The Customer Portal configuration createPortalSession uses. */
+  portalConfigurationId: string;
   /** What this run created, for logging. Empty on a re-run. */
   created: string[];
+  /** What this run changed back to the settings in code. Only the portal configuration can appear here. */
+  updated: string[];
 }
 
 function assertAmount(name: string, n: number) {
@@ -41,9 +48,11 @@ function assertMeterSettings(meter: Stripe.Billing.Meter) {
 }
 
 /**
- * Creates the Billing Meter, products and prices the config refers to, in a
- * sandbox or live mode, if they do not exist yet. Everything is found by
- * lookup key (prices) or event name (meter), so re-running it creates nothing.
+ * Creates the Billing Meter, products and prices the config refers to, and the
+ * Customer Portal configuration, in a sandbox or live mode, if they do not
+ * exist yet. Everything is found by lookup key (prices), event name (meter) or
+ * metadata (portal), so re-running it creates nothing. A portal configuration
+ * that was changed is set back; prices are never changed.
  *
  * Prices are created without `tax_behavior`, so they follow the account's
  * default tax behavior and Stripe Tax can be turned on later without replacing
@@ -173,5 +182,13 @@ export async function bootstrapCatalog(
     prices.overage = price.id;
   }
 
-  return { meterId: meter.id, prices, created };
+  const portal = await bootstrapPortal(stripe, config, catalog.portal);
+  if (portal.change === "created") created.push(`portal configuration ${portal.id}`);
+  return {
+    meterId: meter.id,
+    prices,
+    portalConfigurationId: portal.id,
+    created,
+    updated: portal.change === "updated" ? [`portal configuration ${portal.id}`] : [],
+  };
 }

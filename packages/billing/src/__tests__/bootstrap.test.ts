@@ -54,7 +54,7 @@ describe("bootstrapCatalog", () => {
 
     expect(Object.keys(result.prices).sort()).toEqual(["fleet", "overage", "pro", "team"]);
     // The meter, then a product and a price for each of the three plans and the overage.
-    expect(result.created).toHaveLength(9);
+    expect(result.created).toHaveLength(10);
   });
 
   test("a second run finds everything by lookup key and creates nothing", async () => {

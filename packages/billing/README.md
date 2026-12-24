@@ -79,7 +79,7 @@ One database pairs with one Stripe mode. `billing_customer` keys on the subject 
 
 ## 3. Set up Stripe
 
-**Catalog.** Create the meter, products and prices once per sandbox and once in live mode. `bootstrapCatalog` finds existing objects by lookup key and event name, so it is safe to re-run:
+**Catalog and portal.** Create the meter, products, prices and the Customer Portal configuration once per sandbox and once in live mode. `bootstrapCatalog` finds existing objects by lookup key, event name and metadata, so it is safe to re-run:
 
 ```ts
 import { bootstrapCatalog } from "@context-kit/billing";
@@ -92,10 +92,19 @@ await bootstrapCatalog(billing.stripe, billing.config, {
     fleet: { productName: "OKtoMerge Fleet", unitAmount: 19900 },
   },
   overage: { productName: "OKtoMerge credits", unitAmount: 12, meterDisplayName: "Credits" },
+  portal: {                  // all optional
+    headline: "OKtoMerge billing",
+    privacyPolicyUrl: "https://example.com/privacy",
+    termsOfServiceUrl: "https://example.com/terms",
+  },
 });
 ```
 
 Prices are created without `tax_behavior`, so Stripe Tax can be turned on later without replacing them.
+
+**Customer Portal.** The configuration it makes lets a customer change the payment method, read invoices and cancel at the end of the period. Plan changes and pausing are off: the portal cannot change a subscription that has a metered price, and a paused subscription has no plan. `createPortalSession` finds this configuration by its `context_kit_billing` metadata, whose value is the meter event name, and throws if `bootstrapCatalog` has not been run in that mode. Pass `configuration` to use another one.
+
+Stripe's Dashboard edits only the account's default portal configuration, so change this one in code: a run of `bootstrapCatalog` sets the features back and applies new `portal` texts. Leaving a text out does not clear one that was set before.
 
 **Price changes.** Create the new price with `transfer_lookup_key: true` and `metadata.plan_key` set to the plan. New checkouts use it at once; existing subscribers keep their price until you migrate them. The plan key in metadata keeps old prices recognisable.
 
@@ -116,7 +125,6 @@ invoice.payment_failed
 **Account settings to decide.**
 - *Invoice finalization grace period* (Billing settings). Usage reported after an invoice finalizes is never billed. Raise it (up to 72 hours) and set `invoiceGraceHours` to the same value.
 - *What happens after the last failed retry* (cancel, mark unpaid, or leave past due). The package handles all three; `gracePeriodDays` decides when a `past_due` subject loses its paid plan.
-- *Customer Portal*: enable payment method updates, invoice history and cancellation. The portal cannot change a subscription that has a metered price, so do not offer plan switching there.
 
 ## 4. Wire up Next.js
 

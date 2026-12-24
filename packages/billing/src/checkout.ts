@@ -1,7 +1,7 @@
 import { and, eq, inArray } from "drizzle-orm";
 import type Stripe from "stripe";
 import { lookupKeyForPlan } from "./config.js";
-import { ensureCustomer, getCustomerId, assertSubjectId, type CustomerDetails } from "./customers.js";
+import { ensureCustomer, assertSubjectId, type CustomerDetails } from "./customers.js";
 import { billingCustomer, billingSubscription } from "./schema/postgres.js";
 import { syncSubscription, type SyncResult } from "./subscriptions.js";
 import { billingLock } from "./locks.js";
@@ -220,24 +220,4 @@ export async function completeCheckout(
   await recordSessionCustomer(ctx.db, session, expected.subjectId);
   const subscriptionId = typeof session.subscription === "string" ? session.subscription : session.subscription.id;
   return syncSubscription(ctx, subscriptionId);
-}
-
-/**
- * Creates a Customer Portal session (cards, invoices, cancellation) and returns
- * its URL. The portal cannot change a subscription that has a metered price, so
- * plan changes are not offered there.
- */
-export async function createPortalSession(
-  ctx: BillingContext,
-  input: { subjectId: string; returnUrl: string; configuration?: string }
-): Promise<{ url: string }> {
-  assertSubjectId(input.subjectId);
-  const customer = await getCustomerId(ctx.db, input.subjectId);
-  if (!customer) throw new Error(`Subject ${input.subjectId} has no Stripe customer yet`);
-  const session = await ctx.stripe.billingPortal.sessions.create({
-    customer,
-    return_url: input.returnUrl,
-    ...(input.configuration ? { configuration: input.configuration } : {}),
-  });
-  return { url: session.url };
 }

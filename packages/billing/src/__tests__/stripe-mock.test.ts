@@ -4,6 +4,7 @@ import { createStripeClient } from "../stripe-client";
 import { buildCheckoutParams } from "../checkout";
 import { buildMeterEventParams } from "../usage";
 import { buildPlanChangeParams, buildPlanPreviewParams } from "../plan-change";
+import { buildPortalParams } from "../portal";
 import { bootstrapCatalog } from "../bootstrap";
 import { testConfig } from "./helpers/config";
 
@@ -83,8 +84,12 @@ describe.skipIf(!enabled)("request shapes accepted by stripe-mock (Stripe's Open
     expect(customer.object).toBe("customer");
   });
 
-  test("portal session", async () => {
-    const session = await client().billingPortal.sessions.create({ customer: "cus_123", return_url: "https://app.test/b" });
+  test("portal session, and the lookup and update of its configuration", async () => {
+    expect((await client().billingPortal.configurations.list({ active: true, limit: 100 })).object).toBe("list");
+    const params = buildPortalParams({ headline: "h", privacyPolicyUrl: "https://app.test/p", termsOfServiceUrl: "https://app.test/t", defaultReturnUrl: "https://app.test/b" });
+    const updated = await client().billingPortal.configurations.update("bpc_123", { active: true, ...params });
+    expect(updated.object).toBe("billing_portal.configuration");
+    const session = await client().billingPortal.sessions.create({ customer: "cus_123", return_url: "https://app.test/b", configuration: "bpc_123" });
     expect(session.object).toBe("billing_portal.session");
   });
 
@@ -138,7 +143,9 @@ describe.skipIf(!enabled)("request shapes accepted by stripe-mock (Stripe's Open
       },
       overage: { productName: "Credits", unitAmount: 12, meterDisplayName: "Credits" },
     });
-    expect(result.created.length).toBeGreaterThan(0);
+    // Meter, three plans and the overage with a product and a price each, and the portal configuration.
+    expect(result.created).toHaveLength(10);
+
   });
 
   test("an unknown parameter is rejected, so the checks above have teeth", async () => {
