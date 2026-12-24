@@ -186,6 +186,13 @@ describe("runTail", () => {
     expect(client.out).not.toContain("fp-backend");
   });
 
+  test("prints control characters in a message as spaces", async () => {
+    await seedClientError({ fingerprint: "fp-esc", message: "a\u001b[2Jb\r\nc" });
+    const { out } = await runCli(() => runTail({ db: testDb, dialect: DIALECT }));
+    expect(out).toContain("a [2Jb c");
+    expect(out).not.toContain("\u001b");
+  });
+
   test("prints each error's source", async () => {
     await seedClientError({ fingerprint: "fp-backend", source: "server" });
     const { out } = await runCli(() =>

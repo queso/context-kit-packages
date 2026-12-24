@@ -189,6 +189,14 @@ function describeError(error: unknown): {
   return { name: "Error", message: describeValue(error), stack: null };
 }
 
+/** The unbroken run of `    at ...` lines that ends a stack. */
+function trailingFrames(stack: string): string[] {
+  const lines = stack.trimEnd().split("\n");
+  let start = lines.length;
+  while (start > 0 && /^\s+at /.test(lines[start - 1] ?? "")) start -= 1;
+  return lines.slice(start);
+}
+
 /**
  * A Drizzle query error's message is the statement followed by every bound
  * value, which in an app means logins, customer ids and whatever else the
@@ -216,12 +224,13 @@ function dropQueryParams(
   if (stack === null) return { name, message: cleaned, stack: null };
 
   // V8 starts a stack with `${name}: ${message}`, so the header can be swapped
-  // whole. If something rewrote the stack, cut the params line up to the
-  // first frame instead.
+  // whole. If something rewrote the stack, keep only the frame lines at its
+  // end: a bound value can hold a line that looks like a frame, so there is no
+  // safe place to stop cutting from the front.
   const header = `${name}: ${message}`;
   const cleanedStack = stack.startsWith(header)
     ? `${name}: ${cleaned}${stack.slice(header.length)}`
-    : stack.replace(/\nparams: [\s\S]*?(?=\n\s+at |$)/, "");
+    : [`${name}: ${cleaned}`, ...trailingFrames(stack)].join("\n");
   return { name, message: cleaned, stack: cleanedStack };
 }
 

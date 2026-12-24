@@ -926,6 +926,17 @@ describe("Drizzle query errors", () => {
     expect(row.stack).toBe(`Error: Failed query: ${QUERY}\n    at insertUser (/srv/app/a.js:1:1)`);
   });
 
+  test("a rewritten stack keeps only its frames, even when a parameter looks like one", async () => {
+    const reporter = createServerErrorReporter(sqliteConfig());
+    const error = new DrizzleQueryError(QUERY, ["x\n    at fake (y)\nSECRET_PARAM", 2]);
+    error.stack = `Wrapped: ${error.message}\n    at insertUser (/srv/app/a.js:1:1)`;
+    await reporter.reportServerError(error);
+
+    expect((await readOnlyClientError()).stack).toBe(
+      `Error: Failed query: ${QUERY}\n    at insertUser (/srv/app/a.js:1:1)`
+    );
+  });
+
   test("a real query failure through Drizzle stores no bound values", async () => {
     let thrown: unknown;
     try {

@@ -40,6 +40,7 @@ The `client_error` table gains four columns and an index. After upgrading, run `
 - Reports sent while the page unloads or navigates now get a chance to arrive: the reporter sends with `fetch(..., { keepalive: true })`, which lets the request continue after the page is gone. Delivery is still best-effort
 - If the browser rejects the keepalive request (in-flight keepalive bodies are limited to 64 KB in total), the reporter retries once without `keepalive`. Timeouts are not retried
 - The reporter truncates `message` (2,000 characters), `url` (2,048), `userAgent` (1,024) and `environment` (64) before sending, matching the server's stored caps. If the encoded body still exceeds 64 KB, which multi-byte or escaped characters can cause, it drops `componentStack` and then `stack`, so a report never hits the server's 64 KB body limit
+- `error-tracker tail` prints control characters in a message as spaces, so a reported message cannot send escape sequences to the terminal
 
 ### Known limitations
 

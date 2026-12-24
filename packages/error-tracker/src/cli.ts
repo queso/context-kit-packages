@@ -121,7 +121,11 @@ export async function runTail(options: TailOptions): Promise<void> {
           err.lastSeenAt instanceof Date
             ? err.lastSeenAt.toISOString()
             : String(err.lastSeenAt);
-        const msg = String(err.message ?? "").slice(0, 50);
+        // A browser report's message is anyone's text: without this, an escape
+        // sequence in it would reach the operator's terminal.
+        const msg = String(err.message ?? "")
+          .replace(/\p{Cc}+/gu, " ")
+          .slice(0, 50);
         console.log(
           padRight(String(err.fingerprint ?? "").slice(0, 18), 20) +
             padRight(String(err.source ?? "client"), 8) +
