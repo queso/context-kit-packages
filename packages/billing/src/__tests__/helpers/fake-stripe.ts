@@ -76,6 +76,10 @@ export interface SubscriptionSpec {
   openInvoicesFinalizedAt?: number[];
   /** paid_at of invoices the subscription has paid. */
   paidInvoicesPaidAt?: number[];
+  /** Why the latest invoice was made. Default "subscription_cycle", as for every other invoice. */
+  latestInvoiceReason?: string;
+  /** When it was paused. */
+  pausedAt?: number;
   /** When the subscription started. Default: the period start. */
   startDate?: number;
   /** When the subscription ended. */
@@ -277,7 +281,8 @@ export class FakeStripe {
     if (spec.latestInvoiceFinalizedAt !== undefined && spec.latestInvoiceFinalizedAt !== null) {
       const status = spec.latestInvoiceStatus ?? "open";
       latestInvoice = invoice(`in_${spec.id}`, status, status === "draft" ? null : spec.latestInvoiceFinalizedAt);
-      if (status === "open") this.invoices.set(String(latestInvoice.id), latestInvoice);
+      Object.assign(latestInvoice, { created: spec.latestInvoiceFinalizedAt, billing_reason: spec.latestInvoiceReason ?? "subscription_cycle" });
+      this.invoices.set(String(latestInvoice.id), latestInvoice);
     }
     Object.assign(sub, {
       id: spec.id,
@@ -288,6 +293,7 @@ export class FakeStripe {
       trial_end: spec.trialEnd ?? null,
       start_date: spec.startDate ?? periodStart,
       ended_at: spec.endedAt ?? null,
+      ...(spec.pausedAt ? { status_details: { paused: { transitioned_at: spec.pausedAt, type: "subscription" } } } : {}),
       livemode: spec.livemode ?? false,
       billing_mode: { type: "flexible", flexible: { proration_discounts: "included" } },
       items: { object: "list", data: items, has_more: false, url: `/v1/subscription_items?subscription=${spec.id}` },

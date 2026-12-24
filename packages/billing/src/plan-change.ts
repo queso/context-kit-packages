@@ -130,18 +130,18 @@ const CHANGEABLE = new Set<string>(["active", "trialing"]);
 
 /** This month's allowance before a change of `sub` to `plan`, and after it if it is made now. */
 async function allowances(ctx: BillingContext, db: BillingDb, input: PlanChangeInput, sub: Stripe.Subscription, fromPlan: string | null) {
+  // The stored row can lag behind Stripe, and a wrong history would let a
+  // downgrade through or refuse one.
+  const { outcome } = await syncSubscription({ ...ctx, db }, sub.id);
+  if (outcome !== "synced") {
+    throw new PlanChangeError("unsupported_subscription", `cannot change the plan of ${sub.id}: its metadata in Stripe names another subject`);
+  }
   const units = (plan: string | null) => (plan === null ? 0 : ctx.config.plans[plan]!.includedUnits);
   if (ctx.config.allowance === "full") return { before: units(fromPlan), after: units(input.plan) };
 
-  // The stored row can lag behind Stripe, and a wrong history would let a
-  // downgrade through or refuse one.
-  await syncSubscription({ ...ctx, db }, sub.id);
   const rows = await db.select().from(billingSubscription).where(eq(billingSubscription.subjectId, input.subjectId));
   const now = ctx.now?.() ?? new Date();
   const holdings = rows.map((row) => ({ id: row.stripeSubscriptionId, ...holdingOf(ctx.config, row, now) }));
-  if (!holdings.some((h) => h.id === sub.id)) {
-    throw new PlanChangeError("unsupported_subscription", `cannot change the plan of ${sub.id}: its metadata in Stripe names another subject`);
-  }
   const change = { plan: input.plan, from: now.toISOString() };
   const changed = holdings.map((h) => (h.id === sub.id ? { ...h, history: [...h.history, change] } : h));
   return { before: proratedAllowance(ctx.config, holdings, now), after: proratedAllowance(ctx.config, changed, now) };

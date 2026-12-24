@@ -36,7 +36,7 @@ export default async function BillingPage(props: {
       <p>
         Plan: {status.plan ?? "none"}, {status.includedUnits} credits a month
       </p>
-      {status.allowance !== status.includedUnits && (
+      {status.plan !== null && status.allowance !== status.includedUnits && (
         <p>This month: {status.allowance} credits, because your plan started or changed during the month.</p>
       )}
       {status.inGracePeriod && <p>Payment failed. The plan stops on {day(status.graceEndsAt)}.</p>}

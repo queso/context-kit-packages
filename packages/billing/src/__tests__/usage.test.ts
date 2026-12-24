@@ -11,7 +11,7 @@ import type { BillingContext } from "../types";
 describe("getOverage", () => {
   const at = (iso: string) => new Date(iso);
 
-  test("adds up the overage of one subject in the UTC month, whatever became of the rows", async () => {
+  test("adds up the overage of one subject in the UTC month, without what will never be billed", async () => {
     const { db } = await createTestDb();
     const ctx = { db, stripe: new FakeStripe().client(), config: testConfig } as BillingContext;
     expect(await getOverage(ctx, "1", at("2026-01-20T00:00:00Z"))).toBe(0);
@@ -21,11 +21,15 @@ describe("getOverage", () => {
       ["none", "1", 0, "2026-01-02T00:00:00Z"],
       ["last", "1", 100, "2026-01-31T23:59:59Z"],
       ["after", "1", 1000, "2026-02-01T00:00:00Z"],
+      ["refused", "1", 7, "2026-01-02T00:00:00Z"],
+      ["too_late", "1", 7, "2026-01-02T00:00:00Z"],
       ["other", "2", 10_000, "2026-01-02T00:00:00Z"],
     ] as const) {
       await enqueueUsage(ctx, { sourceId, subjectId, value, occurredAt: at(occurredAt) });
     }
     await db.update(billingUsageReport).set({ status: "sent" }).where(eq(billingUsageReport.sourceId, "first"));
+    await db.update(billingUsageReport).set({ status: "failed" }).where(eq(billingUsageReport.sourceId, "refused"));
+    await db.update(billingUsageReport).set({ status: "late" }).where(eq(billingUsageReport.sourceId, "too_late"));
     expect(await getOverage(ctx, "1", at("2026-01-20T00:00:00Z"))).toBe(110);
   });
 

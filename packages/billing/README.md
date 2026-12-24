@@ -286,7 +286,7 @@ export default async function BillingPage(props: {
       <p>
         Plan: {status.plan ?? "none"}, {status.includedUnits} credits a month
       </p>
-      {status.allowance !== status.includedUnits && (
+      {status.plan !== null && status.allowance !== status.includedUnits && (
         <p>This month: {status.allowance} credits, because your plan started or changed during the month.</p>
       )}
       {status.inGracePeriod && <p>Payment failed. The plan stops on {day(status.graceEndsAt)}.</p>}
@@ -468,7 +468,7 @@ export async function recordUsage(
 }
 ```
 
-- `creditsUsed` takes off the credits already billed as overage (`getOverage`). Without that, a customer with overage who upgrades would be billed overage for the credits the upgrade adds.
+- `creditsUsed` takes off the credits already billed as overage (`getOverage`). Overage rows that ended as `failed` or `late` are not billed, so those credits stay in. Without that, a customer with overage who upgrades would be billed overage for the credits the upgrade adds.
 - `usageRecords` is the app's own ledger table, with one row per run and the run id as primary key.
 - The month is the UTC calendar month, which is Stripe's billing period for subscriptions this package creates.
 - Credits paid for by a trial or launch grant are not part of the plan's allowance. Leave them out of `usedBefore`, `units` and the `unitsUsed` of a plan change.
@@ -654,7 +654,7 @@ Stripe prorates the price by time, so the allowance is prorated the same way. `i
 - The current plan is taken to hold until the end of the month, or until `cancelAt` when that is earlier.
 - Time without a subscription counts as the fallback plan, or as zero with `fallbackPlan: null`.
 - With two subscriptions at once, the larger plan counts.
-- When a renewal is unpaid and the grace period is over, or the subscription is `unpaid`, the time since the start of that period does not count. That also holds after Stripe cancels the subscription, and when the invoice is voided or marked uncollectible. It counts again once the invoice is paid.
+- When a renewal is unpaid and the grace period is over, or the subscription is `unpaid`, the time since the start of that period does not count. That also holds after Stripe cancels the subscription, whatever becomes of the invoice, unless it is paid. While the subscription still runs, marking the invoice uncollectible makes it `active` in Stripe, and then the period counts.
 - After an immediate cancellation, `plan` is null and `allowance` is what the plan earned until then. Gate on `plan`.
 
 `billing_subscription.plan_history` stores the plans and their start times. Where the times come from:
@@ -665,7 +665,9 @@ Stripe prorates the price by time, so the allowance is prorated the same way. `i
 | Its plan changes | `period.start` of the proration invoice items Stripe creates for the change. This is the second Stripe bills the change from, also when a webhook is late or `reconcile` finds the change days later. If the key may not read invoice items, it is the time of the sync that sees the change |
 | Its plan changes without a proration, for example in the Dashboard with proration turned off | the time of the sync that sees it. Stripe then does not adjust the fee, so a downgrade made this way takes away units that were paid for. Leave proration on |
 | It ends | `ended_at`, or the start of its last period when the invoice for that period was not paid |
-| A trial pauses | `trial_end` |
+| It is paused | `status_details.paused.transitioned_at`, or `trial_end` without one |
+
+The history names plans by their key in the config. Do not rename a key: time spent on a plan under its old key would stop counting.
 
 `allowance: "full"` in the config turns this off: every month then has the whole `includedUnits` of the current plan. A customer who joins on the last day of a month pays for one day and gets a month's units.
 
@@ -693,7 +695,7 @@ When a subscription is canceled at once, in the Dashboard or by Stripe after the
 
 It also stops open and draft invoices from being collected by themselves. If the cancellation comes within the finalization grace period, the draft invoice of the previous month has to be finalized by hand.
 
-Rows not sent yet are marked `failed`: with `canceled_without_final_invoice` for the period cut short, and with `canceled_before_invoice_finalized` for the previous month. Rows sent before the cancellation stay `sent`, although Stripe did not bill them. This lists them:
+Rows not sent yet are marked `failed`: with `canceled_without_final_invoice` for the period cut short, and with `canceled_before_invoice_finalized` for the previous month. Rows sent before the cancellation stay `sent`, although Stripe did not bill them. `getOverage` still counts them, so a customer who subscribes again in that month is not billed for them. This lists them:
 
 ```sql
 select r.source_id, r.subject_id, r.value

@@ -392,6 +392,80 @@ describe("plan history", () => {
     expect(await allowance()).toBe(Math.floor((2000 * 19 + 250 * 8) / 28));
   });
 
+  test("a newer invoice for something else does not make the unpaid renewal count", async () => {
+    put("2025-06-01T00:00:00Z", "fleet", {
+      status: "canceled",
+      periodStart: unix("2026-02-01T00:00:00Z"),
+      endedAt: unix("2026-02-20T00:00:00Z"),
+      openInvoicesFinalizedAt: [unix("2026-02-01T01:00:00Z")],
+      latestInvoiceFinalizedAt: unix("2026-02-10T00:00:00Z"),
+      latestInvoiceStatus: "paid",
+      latestInvoiceReason: "subscription_update",
+    });
+    setTime("2026-02-21T00:00:00Z");
+    await syncSubscription(ctx, "sub_1");
+    expect(await allowance()).toBe(0);
+  });
+
+  test("a paid subscription that is paused stops then, also when it had a trial long ago", async () => {
+    const trialEnd = unix("2025-06-11T00:00:00Z");
+    put("2025-06-01T00:00:00Z", "fleet", { trialEnd });
+    setTime("2026-01-10T00:00:00Z");
+    await syncSubscription(ctx, "sub_1");
+    put("2025-06-01T00:00:00Z", "fleet", { trialEnd, status: "paused", pausedAt: unix("2026-01-16T12:00:00Z") });
+    setTime("2026-01-17T00:00:00Z");
+    await syncSubscription(ctx, "sub_1");
+    expect(await allowance()).toBe(1000);
+  });
+
+  test("syncing a canceled subscription again does not count the time it was paused before", async () => {
+    const trialEnd = unix("2026-01-02T00:00:00Z");
+    put("2026-01-01T00:00:00Z", "fleet", { status: "paused", trialEnd, pausedAt: trialEnd });
+    setTime("2026-01-03T00:00:00Z");
+    await syncSubscription(ctx, "sub_1");
+    put("2026-01-01T00:00:00Z", "fleet", { status: "canceled", trialEnd, endedAt: unix("2026-01-25T00:00:00Z") });
+    setTime("2026-01-26T00:00:00Z");
+    for (let i = 0; i < 3; i++) await syncSubscription(ctx, "sub_1");
+    expect(await allowance()).toBe(64);
+  });
+
+  test("a charge that starts in the future does not undo a plan change made after it", async () => {
+    put("2025-06-01T00:00:00Z", "fleet");
+    // Removing a cancellation set for the 20th charges Fleet from the 20th on.
+    fake.invoiceItems.unshift({
+      id: "ii_future",
+      object: "invoiceitem",
+      customer: "cus_1",
+      date: unix("2026-01-10T00:00:00Z"),
+      amount: 7000,
+      proration: true,
+      parent: { type: "subscription_details", subscription_details: { subscription: "sub_1" } },
+      period: { start: unix("2026-01-20T00:00:00Z"), end: unix("2026-02-01T00:00:00Z") },
+      pricing: { type: "price_details", price_details: { price: "price_fleet", product: "prod" } },
+    });
+    setTime("2026-01-10T00:00:01Z");
+    await syncSubscription(ctx, "sub_1");
+    setTime("2026-01-12T00:00:00Z");
+    await dashboardChange("pro");
+    for (const time of ["2026-01-12T00:00:05Z", "2026-01-25T00:00:00Z"]) {
+      setTime(time);
+      await syncSubscription(ctx, "sub_1");
+      expect(await history()).toEqual(["fleet 2025-06-01T00:00:00.000Z", "pro 2026-01-12T00:00:00.000Z"]);
+    }
+  });
+
+  test("a change whose proration rounds to nothing is still dated by it", async () => {
+    put("2025-06-01T00:00:00Z", "fleet");
+    setTime("2026-01-10T00:00:00Z");
+    await syncSubscription(ctx, "sub_1");
+    setTime("2026-01-31T23:59:00Z");
+    await dashboardChange("pro");
+    expect(fake.invoiceItems.map((i) => Number(i.amount))).toEqual([0, -0]);
+    setTime("2026-02-02T00:00:00Z");
+    await syncSubscription(ctx, "sub_1");
+    expect(await allowance()).toBe(250);
+  });
+
   test("an invoice made by the cancellation itself does not make the period unpaid", async () => {
     setTime("2026-01-20T00:00:00Z");
     put("2025-06-01T00:00:00Z", "fleet", {
@@ -498,6 +572,15 @@ describe("plan history", () => {
       put("2026-01-16T12:00:00Z", "team", { id: "sub_2" });
       expect(await previewPlanChange(ctx, { subjectId: "1", plan: "pro", unitsUsed: 1125 })).toMatchObject({ allowance: 1125 });
       await expect(previewPlanChange(ctx, { subjectId: "1", plan: "pro", unitsUsed: 1126 })).rejects.toMatchObject({ reason: "allowance_used" });
+    });
+
+    test("with a stored row, metadata that names another subject is refused too, in both modes", async () => {
+      put("2025-06-01T00:00:00Z", "fleet", { metadata: { subject_id: "someone_else" } });
+      for (const mode of ["prorated", "full"] as const) {
+        const call = changePlan({ ...ctx, config: { ...ctx.config, allowance: mode } }, { subjectId: "1", plan: "pro", unitsUsed: 0 });
+        await expect(call).rejects.toMatchObject({ reason: "unsupported_subscription" });
+      }
+      expect(posts()).toHaveLength(0);
     });
 
     test("is refused when the stored row still says the plan was unpaid", async () => {

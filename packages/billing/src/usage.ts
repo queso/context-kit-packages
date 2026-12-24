@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gte, inArray, isNull, lt, or, sql, sum } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, lt, notInArray, or, sql, sum } from "drizzle-orm";
 import type Stripe from "stripe";
 import { monthStartUtc } from "./allowance.js";
 import { billingCustomer, billingSubscription, billingUsageReport } from "./schema/postgres.js";
@@ -29,7 +29,8 @@ function assertNonNegativeInteger(name: string, n: number): void {
  * The units recorded as overage for a subject in the UTC calendar month of
  * `at`. They are paid for separately, so take them off the month's usage before
  * comparing it with the allowance. Otherwise a customer who already has overage
- * would get less from an upgrade than it paid for.
+ * would get less from an upgrade than it paid for. Rows that ended as `failed`
+ * or `late` are never billed, so they are not in it.
  */
 export async function getOverage(ctx: Pick<BillingContext, "db">, subjectId: string, at: Date): Promise<number> {
   const [row] = await ctx.db
@@ -38,6 +39,7 @@ export async function getOverage(ctx: Pick<BillingContext, "db">, subjectId: str
     .where(
       and(
         eq(billingUsageReport.subjectId, subjectId),
+        notInArray(billingUsageReport.status, ["failed", "late"]),
         gte(billingUsageReport.occurredAt, monthStartUtc(at)),
         lt(billingUsageReport.occurredAt, monthStartUtc(at, 1))
       )
