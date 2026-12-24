@@ -167,6 +167,8 @@ export async function openPortal(formData: FormData) {
 </form>
 ```
 
+Checkout never starts a Stripe trial: the first charge is made when the customer finishes Checkout. An app that wants a trial without a card gives new subjects a grant in its own ledger. A `trialing` subscription that Stripe produces some other way still counts as the paid plan.
+
 Checkout renews subscriptions on the 1st of each month at 00:00 UTC (`anchorToMonthStart`, default true), so Stripe's billing period matches a calendar-month usage ledger. The package sets `subscription_data.billing_cycle_anchor_config` (day 1, 00:00 UTC) and Stripe computes the anchor when the subscription is created, including around short months. The first invoice is prorated.
 
 `createCheckoutSession` expires the subject's other open Checkout Sessions, so a subject has one open session at a time. As a second guard, enable Stripe's "Limit customers to one subscription" setting ([docs](https://docs.stripe.com/payments/checkout/limit-subscriptions)).
@@ -304,4 +306,4 @@ Store it as `STRIPE_TEST_SECRET_KEY` in your secrets manager. To run the suite i
 
 - Plan changes between paid plans (`previewPlanChange`, `changePlan`), needed because the portal cannot update a subscription with a metered price.
 - Handling the meter error thin events.
-- Storage for a customer-set spending cap, and trials: both wait on decisions recorded in issue #7.
+- Storage for a customer-set spending cap. The app enforces its own cap (issue #7, section 3).

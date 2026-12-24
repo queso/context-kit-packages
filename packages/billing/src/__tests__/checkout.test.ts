@@ -175,6 +175,13 @@ describe("createCheckoutSession", () => {
     expect(checkoutCreates()).toHaveLength(0);
   });
 
+  test("never starts a Stripe trial, so the first charge is made at Checkout", async () => {
+    await createCheckoutSession(ctx, input);
+    const params = checkoutCreates()[0]?.params as Record<string, Record<string, unknown>>;
+    expect(Object.keys(params.subscription_data!).sort()).toEqual(["billing_cycle_anchor_config", "metadata"]);
+    expect(params).not.toHaveProperty("payment_method_collection");
+  });
+
   test("refuses the fallback plan, which has no price", async () => {
     await expect(createCheckoutSession(ctx, { ...input, plan: "free" })).rejects.toBeInstanceOf(UnknownPlanError);
     expect(checkoutCreates()).toHaveLength(0);
