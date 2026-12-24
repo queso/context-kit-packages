@@ -2,13 +2,20 @@
 
 import * as React from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useAuthContext } from "./auth-provider";
 import { useSession } from "../hooks/use-session";
 import { cn } from "../lib/utils";
 import { Avatar, AvatarImage, AvatarFallback } from "./ui/avatar";
 
 export type UserButtonProps = {
+  /** Runs after signing out, in place of the redirect to `afterSignOutUrl`. */
   onSignOut?: () => void;
+  /**
+   * Where to go after signing out.
+   * @default "/sign-in"
+   */
+  afterSignOutUrl?: string;
   profileUrl?: string;
   className?: string;
   classNames?: {
@@ -20,13 +27,16 @@ export type UserButtonProps = {
 
 export function UserButton({
   onSignOut,
+  afterSignOutUrl = "/sign-in",
   profileUrl = "/profile",
   className,
   classNames,
 }: UserButtonProps) {
   const { client } = useAuthContext();
   const { data } = useSession();
+  const router = useRouter();
   const [open, setOpen] = React.useState(false);
+  const [signOutFailed, setSignOutFailed] = React.useState(false);
   const containerRef = React.useRef<HTMLDivElement>(null);
 
   const user = data?.user;
@@ -50,16 +60,34 @@ export function UserButton({
   const initials = user.name ? user.name.charAt(0).toUpperCase() : "?";
 
   const handleSignOut = async () => {
+    setSignOutFailed(false);
+    try {
+      const result = await (client as Record<string, Function>).signOut();
+      if (result?.error) throw result.error;
+    } catch {
+      // The session is still active, so the menu stays open and says so.
+      setSignOutFailed(true);
+      return;
+    }
     setOpen(false);
-    await (client as Record<string, Function>).signOut();
-    onSignOut?.();
+
+    if (onSignOut) {
+      onSignOut();
+      return;
+    }
+    router.push(afterSignOutUrl);
+    // Drop the signed-in pages the router has cached.
+    router.refresh();
   };
 
   return (
     <div ref={containerRef} className={cn("relative inline-block", className)}>
       <button
         type="button"
-        onClick={() => setOpen((prev) => !prev)}
+        onClick={() => {
+          setSignOutFailed(false);
+          setOpen((prev) => !prev);
+        }}
         aria-haspopup="menu"
         aria-expanded={open}
       >
@@ -109,6 +137,11 @@ export function UserButton({
           >
             Sign out
           </button>
+          {signOutFailed && (
+            <p role="alert" className="px-2 py-1.5 text-sm text-destructive">
+              Could not sign out. Please try again.
+            </p>
+          )}
         </div>
       )}
     </div>

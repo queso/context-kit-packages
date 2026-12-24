@@ -12,10 +12,10 @@ function fileExists(relativePath: string) {
 
 // ---------------------------------------------------------------------------
 // Mock @context-kit/auth/client
-// Note: Better Auth uses `forgetPassword` (not `forgotPassword`)
+// Note: Better Auth uses `requestPasswordReset` (not `forgotPassword`)
 // ---------------------------------------------------------------------------
 
-const mockForgetPassword = mock(() =>
+const mockRequestPasswordReset = mock(() =>
   Promise.resolve({ data: { status: true }, error: null })
 );
 const mockResetPassword = mock(() =>
@@ -27,7 +27,7 @@ const mockSignOut = mock(() => Promise.resolve({ data: null, error: null }));
 const mockSignUp = mock(() => Promise.resolve({ data: null, error: null }));
 
 const mockAuthClient = {
-  forgetPassword: mockForgetPassword,
+  requestPasswordReset: mockRequestPasswordReset,
   resetPassword: mockResetPassword,
   useSession: mockUseSession,
   signIn: mockSignIn,
@@ -53,9 +53,12 @@ const mockGet = mock((key: string) => {
 const mockSearchParams = { get: mockGet };
 const mockUseSearchParams = mock(() => mockSearchParams);
 const mockPush = mock(() => {});
-const mockUseRouter = mock(() => ({ push: mockPush, replace: mock(() => {}), back: mock(() => {}) }));
+const mockUseRouter = mock(() => ({ push: mockPush, replace: mock(() => {}), back: mock(() => {}), refresh: mock(() => {}) }));
 
 mock.module("next/navigation", () => ({
+  notFound: () => {
+    throw new Error("NEXT_HTTP_ERROR_FALLBACK;404");
+  },
   useSearchParams: mockUseSearchParams,
   useRouter: mockUseRouter,
   usePathname: mock(() => "/"),
@@ -193,7 +196,7 @@ describe("resetPasswordSchema", () => {
 
 describe("ForgotPassword component", () => {
   beforeEach(() => {
-    mockForgetPassword.mockClear();
+    mockRequestPasswordReset.mockClear();
   });
 
   test("ForgotPassword is exported from src/components/forgot-password", async () => {
@@ -230,8 +233,8 @@ describe("ForgotPassword component", () => {
     expect(screen.getByLabelText(/email/i)).toBeDefined();
   });
 
-  test("ForgotPassword calls authClient.forgetPassword with submitted email", async () => {
-    mockForgetPassword.mockResolvedValue({ data: { status: true }, error: null });
+  test("ForgotPassword calls authClient.requestPasswordReset with submitted email", async () => {
+    mockRequestPasswordReset.mockResolvedValue({ data: { status: true }, error: null });
     const { ForgotPassword } = await import("../components/forgot-password");
     const Wrapper = await getWrapper();
     render(<ForgotPassword />, { wrapper: Wrapper });
@@ -241,14 +244,14 @@ describe("ForgotPassword component", () => {
     fireEvent.submit(emailInput.closest("form")!);
 
     await waitFor(() => {
-      expect(mockForgetPassword).toHaveBeenCalledTimes(1);
+      expect(mockRequestPasswordReset).toHaveBeenCalledTimes(1);
     });
-    const callArg = mockForgetPassword.mock.calls[0]?.[0] as Record<string, unknown> | undefined;
+    const callArg = mockRequestPasswordReset.mock.calls[0]?.[0] as Record<string, unknown> | undefined;
     expect(callArg?.email).toBe("user@example.com");
   });
 
   test("ForgotPassword shows success message after submission regardless of email existence", async () => {
-    mockForgetPassword.mockResolvedValue({ data: { status: true }, error: null });
+    mockRequestPasswordReset.mockResolvedValue({ data: { status: true }, error: null });
     const { ForgotPassword } = await import("../components/forgot-password");
     const Wrapper = await getWrapper();
     render(<ForgotPassword />, { wrapper: Wrapper });
@@ -266,7 +269,7 @@ describe("ForgotPassword component", () => {
 
   test("ForgotPassword shows success message even when email does not exist (prevents enumeration)", async () => {
     // Simulates server returning error (no account) but UI must still show success message
-    mockForgetPassword.mockResolvedValue({ data: null, error: { message: "User not found" } });
+    mockRequestPasswordReset.mockResolvedValue({ data: null, error: { message: "User not found" } });
     const { ForgotPassword } = await import("../components/forgot-password");
     const Wrapper = await getWrapper();
     render(<ForgotPassword />, { wrapper: Wrapper });
@@ -284,7 +287,7 @@ describe("ForgotPassword component", () => {
 
   test("ForgotPassword disables submit button during loading", async () => {
     let resolveRequest!: (v: unknown) => void;
-    mockForgetPassword.mockReturnValue(new Promise((res) => { resolveRequest = res; }));
+    mockRequestPasswordReset.mockReturnValue(new Promise((res) => { resolveRequest = res; }));
 
     const { ForgotPassword } = await import("../components/forgot-password");
     const Wrapper = await getWrapper();
@@ -305,7 +308,7 @@ describe("ForgotPassword component", () => {
   });
 
   test("ForgotPassword handles network failure with generic error message", async () => {
-    mockForgetPassword.mockRejectedValue(new Error("Network error"));
+    mockRequestPasswordReset.mockRejectedValue(new Error("Network error"));
     const { ForgotPassword } = await import("../components/forgot-password");
     const Wrapper = await getWrapper();
 
@@ -337,7 +340,7 @@ describe("ForgotPassword component", () => {
     fireEvent.submit(emailInput.closest("form")!);
 
     await waitFor(() => {
-      expect(mockForgetPassword).not.toHaveBeenCalled();
+      expect(mockRequestPasswordReset).not.toHaveBeenCalled();
     });
   });
 

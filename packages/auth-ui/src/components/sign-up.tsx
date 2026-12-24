@@ -6,6 +6,7 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { useRouter } from "next/navigation";
 import { useAuthContext } from "./auth-provider";
 import { signUpSchema, type SignUpFormValues, type PasswordRules } from "../lib/schemas";
+import { resolveCallbackUrl, resolveSocialCallbackUrl } from "../lib/callback-url";
 import { cn } from "../lib/utils";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -33,7 +34,7 @@ export function SignUp({
   callbackUrl = "/",
   passwordRules,
 }: SignUpProps) {
-  const { client } = useAuthContext();
+  const { client, disableSignUp } = useAuthContext();
   const router = useRouter();
 
   const [serverError, setServerError] = React.useState<string | null>(null);
@@ -54,7 +55,6 @@ export function SignUp({
         name: values.name,
         email: values.email,
         password: values.password,
-        callbackURL: callbackUrl,
       });
 
       if (result?.error) {
@@ -62,7 +62,8 @@ export function SignUp({
         return;
       }
 
-      router.push(callbackUrl);
+      router.push(resolveCallbackUrl(callbackUrl));
+      router.refresh();
     } catch {
       setServerError("Something went wrong. Please try again.");
     }
@@ -71,11 +72,13 @@ export function SignUp({
   const handleSocial = async (provider: string) => {
     try {
       const signIn = (client as { signIn: { social: Function } }).signIn;
-      await signIn.social({ provider, callbackURL: callbackUrl });
+      await signIn.social({ provider, callbackURL: resolveSocialCallbackUrl(callbackUrl) });
     } catch {
       setServerError("Something went wrong. Please try again.");
     }
   };
+
+  if (disableSignUp) return null;
 
   return (
     <div className={cn("w-full max-w-md", className, classNames?.card)}>
@@ -86,6 +89,7 @@ export function SignUp({
       )}
 
       <form
+        method="post"
         onSubmit={handleSubmit(onSubmit)}
         className={classNames?.form}
         noValidate

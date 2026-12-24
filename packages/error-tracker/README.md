@@ -18,9 +18,13 @@ Client-side error tracking for Next.js App Router apps. Captures React render cr
 
 ## Installation
 
+The first release of this package is still pending. It will attach a tarball to a [GitHub release](https://github.com/queso/context-kit-packages/releases), and the install command will have this form, with the released version in both places:
+
 ```bash
-bun add @context-kit/error-tracker
+bun add https://github.com/queso/context-kit-packages/releases/download/error-tracker-v<version>/context-kit-error-tracker-<version>.tgz
 ```
+
+The package is not on npm, so `bun add @context-kit/error-tracker` does not work.
 
 ### Peer Dependencies
 

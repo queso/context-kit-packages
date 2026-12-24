@@ -1,4 +1,5 @@
 import { describe, test, expect } from "bun:test";
+import { getAuthTables } from "better-auth/db";
 import { getTableColumns, getTableName, is, Table } from "drizzle-orm";
 import { getTableConfig as getPgTableConfig, PgTable } from "drizzle-orm/pg-core";
 import {
@@ -172,4 +173,25 @@ describe("schema parity between dialects", () => {
       expect(schema.accountRelations).toBeDefined();
     }
   });
+});
+
+describe("schema matches the installed Better Auth", () => {
+  const expected = getAuthTables({});
+
+  test("has the same tables", () => {
+    expect(Object.keys(expected).sort()).toEqual(EXPECTED_TABLES);
+  });
+
+  for (const key of EXPECTED_TABLES) {
+    test(`"${key}" has the same fields, nullability and unique fields`, () => {
+      const fields = Object.entries(expected[key]?.fields ?? {}).map(([name, field]) => [
+        name,
+        { required: field.required ?? true, unique: field.unique ?? false },
+      ]);
+      const columns = Object.entries(getTableColumns(tableOf(postgresSchema, key)))
+        .filter(([name]) => name !== "id") // Better Auth adds the id itself
+        .map(([name, column]) => [name, { required: column.notNull, unique: column.isUnique }]);
+      expect(Object.fromEntries(columns)).toEqual(Object.fromEntries(fields));
+    });
+  }
 });

@@ -37,7 +37,7 @@ const mockAuthClient = {
   },
   signOut: mock(() => Promise.resolve({ data: { status: true }, error: null })),
   useSession: mockUseSession,
-  forgetPassword: mock(() => Promise.resolve({ data: { status: true }, error: null })),
+  requestPasswordReset: mock(() => Promise.resolve({ data: { status: true }, error: null })),
   resetPassword: mock(() => Promise.resolve({ data: { status: true }, error: null })),
 };
 
@@ -52,10 +52,14 @@ mock.module("@context-kit/auth/client", () => ({
 const mockPush = mock((_url: string) => {});
 
 mock.module("next/navigation", () => ({
+  notFound: () => {
+    throw new Error("NEXT_HTTP_ERROR_FALLBACK;404");
+  },
   useRouter: mock(() => ({
     push: mockPush,
     replace: mock(() => {}),
     back: mock(() => {}),
+    refresh: mock(() => {}),
   })),
   useSearchParams: mock(() => ({ get: mock(() => null) })),
   usePathname: mock(() => "/"),

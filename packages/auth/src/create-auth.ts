@@ -1,8 +1,23 @@
-import { betterAuth } from "better-auth";
+import { betterAuth, type BetterAuthOptions, type SocialProviders } from "better-auth";
 import { drizzleAdapter, type DB } from "better-auth/adapters/drizzle";
 import * as sqliteSchema from "./schema/sqlite";
 import * as postgresSchema from "./schema/postgres";
 import type { AuthConfig, AuthInstance } from "./types";
+
+/**
+ * Better Auth checks `disableSignUp` per social provider, separately from the
+ * email/password flag, so a closed app has to set it on every provider.
+ */
+function withoutSignUp(providers: SocialProviders): SocialProviders {
+  return Object.fromEntries(
+    Object.entries(providers).map(([name, provider]) => [
+      name,
+      typeof provider === "function"
+        ? async () => ({ ...(await provider()), disableSignUp: true })
+        : { ...provider, disableSignUp: true },
+    ])
+  ) as SocialProviders;
+}
 
 /**
  * Creates a configured Better Auth instance wired to Drizzle.
@@ -40,6 +55,8 @@ export function createAuth(config: AuthConfig): AuthInstance {
 
   if (config.socialProviders) {
     for (const [name, provider] of Object.entries(config.socialProviders)) {
+      // A provider given as a function is resolved by Better Auth on first use.
+      if (typeof provider === "function") continue;
       if (!provider.clientId) {
         throw new Error(
           `Social provider "${name}" is missing a valid clientId. Provide a non-empty clientId.`
@@ -66,7 +83,9 @@ export function createAuth(config: AuthConfig): AuthInstance {
     );
   }
 
-  return betterAuth({
+  const disableSignUp = config.disableSignUp ?? false;
+
+  const options: BetterAuthOptions = {
     // Drizzle instances are generic over the consumer's schema, so `db` is
     // typed as `object` in AuthConfig and narrowed to the adapter's DB here.
     // `schema` is passed explicitly so the adapter works even when the
@@ -82,6 +101,7 @@ export function createAuth(config: AuthConfig): AuthInstance {
     },
     emailAndPassword: {
       enabled: true,
+      disableSignUp,
       minPasswordLength,
       maxPasswordLength,
       sendResetPassword: config.sendResetPasswordEmail
@@ -90,6 +110,11 @@ export function createAuth(config: AuthConfig): AuthInstance {
           }
         : undefined,
     },
-    socialProviders: config.socialProviders,
-  });
+    socialProviders:
+      disableSignUp && config.socialProviders
+        ? withoutSignUp(config.socialProviders)
+        : config.socialProviders,
+  };
+
+  return betterAuth(options);
 }

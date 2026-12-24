@@ -29,7 +29,7 @@ const mockAuthClient = {
   useSession: mockUseSession,
   signIn: mock(() => Promise.resolve({ data: null, error: null })),
   signUp: mock(() => Promise.resolve({ data: null, error: null })),
-  forgetPassword: mock(() => Promise.resolve({ data: { status: true }, error: null })),
+  requestPasswordReset: mock(() => Promise.resolve({ data: { status: true }, error: null })),
   resetPassword: mock(() => Promise.resolve({ data: { status: true }, error: null })),
 };
 
@@ -46,9 +46,13 @@ const mockUseRouter = mock(() => ({
   push: mockPush,
   replace: mock(() => {}),
   back: mock(() => {}),
+  refresh: mock(() => {}),
 }));
 
 mock.module("next/navigation", () => ({
+  notFound: () => {
+    throw new Error("NEXT_HTTP_ERROR_FALLBACK;404");
+  },
   useRouter: mockUseRouter,
   useSearchParams: mock(() => ({ get: mock(() => null) })),
   usePathname: mock(() => "/"),

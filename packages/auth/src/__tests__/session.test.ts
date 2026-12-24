@@ -9,6 +9,13 @@ mock.module("next/headers", () => ({
     ),
 }));
 
+// Like the real redirect(), it throws and never returns.
+mock.module("next/navigation", () => ({
+  redirect: (url: string) => {
+    throw new Error(`NEXT_REDIRECT ${url}`);
+  },
+}));
+
 // Raw Better Auth response shape (before our transformation)
 type RawSessionResponse = { user: typeof fakeUser; session: typeof fakeSession } | null;
 
@@ -132,5 +139,28 @@ describe("getUser", () => {
     const auth = createMockAuth(null);
     const user = await getUser(auth);
     expect(user).toBeNull();
+  });
+});
+
+describe("requireSession and requireUser", () => {
+  test("return the session and the user when signed in", async () => {
+    const { requireSession, requireUser } = await import("../session");
+    const auth = createMockAuth(fakeRawSession);
+    expect((await requireSession(auth)).session.id).toBe("session-1");
+    expect((await requireUser(auth)).id).toBe("user-1");
+  });
+
+  test("redirect to /sign-in when signed out", async () => {
+    const { requireSession, requireUser } = await import("../session");
+    const auth = createMockAuth(null);
+    await expect(requireSession(auth)).rejects.toThrow(/^NEXT_REDIRECT \/sign-in$/);
+    await expect(requireUser(auth)).rejects.toThrow(/^NEXT_REDIRECT \/sign-in$/);
+  });
+
+  test("redirect to a custom path with an encoded callbackUrl", async () => {
+    const { requireUser } = await import("../session");
+    await expect(
+      requireUser(createMockAuth(null), { signInPath: "/login", callbackUrl: "/orders?tab=a&b=1" })
+    ).rejects.toThrow("NEXT_REDIRECT /login?callbackUrl=%2Forders%3Ftab%3Da%26b%3D1");
   });
 });
