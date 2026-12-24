@@ -3,6 +3,6 @@ import { getBilling } from "@/lib/billing"
 
 export default async function BillingPage() {
   await connection()
-  const entitlement = await getBilling().getEntitlement("1")
-  return <output>{JSON.stringify(entitlement)}</output>
+  const status = await getBilling().getBillingStatus("1")
+  return <output>{JSON.stringify(status)}</output>
 }

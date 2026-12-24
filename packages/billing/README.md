@@ -229,6 +229,16 @@ With `fallbackPlan: null` there is no fallback plan. The answer is then `{ plan:
 if (ent.plan === null) return deny("Choose a plan to run reviews", ent.reason);
 ```
 
+**The billing page.** `getBillingStatus` returns the same answer in one flat object, with the dates the page shows. It also reads only the local tables:
+
+```ts
+const status = await billing.getBillingStatus(String(account.id));
+// { plan: "pro", includedUnits: 250, paid: true, reason: "grace", status: "past_due", currentPeriodStart, currentPeriodEnd,
+//   cancelAt: null, inGracePeriod: true, graceEndsAt }
+```
+
+`plan` is null when no plan applies, and `status` is null when the subject never subscribed. For a canceled subscription, the period dates are those of its last period. Usage totals are not in it: they are in your own ledger.
+
 The answer is about new work only. The package never stops work already running; gate new runs on `getEntitlement` and let running ones finish.
 
 With Cache Components on, do not wrap `getEntitlement` in `"use cache"` without the subject id as an argument and a tag you invalidate from the webhook; uncached reads are per request and cannot leak between accounts.

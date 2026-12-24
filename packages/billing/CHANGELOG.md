@@ -15,6 +15,7 @@ First release.
 - `ensureCustomer`: one Stripe customer per subject, created with an idempotency key
 - Subscription sync from the API (`syncSubscription`, `syncCustomerSubscriptions`) and `reconcile` to rebuild state
 - `getEntitlement` / `resolveEntitlement`: the plan-gating read, with a grace period for `past_due`. `fallbackPlan` in the config names the plan of a subject without a qualifying subscription, or is `null` for no plan and zero included units (`NoPlanEntitlement`)
+- `getBillingStatus`: the read for a billing page, with plan, subscription status, period, scheduled cancellation, grace period and included units, from local tables only
 - Webhook Route Handler with signature verification and an idempotent event store; payloads are never applied, objects are re-fetched
 - The same handler takes the thin meter error events (`v1.billing.meter.error_report_triggered`, `v1.billing.meter.no_meter_found`) with a second signing secret, and marks the usage rows they name `failed` with the reason
 - Meter-event outbox (`enqueueUsage`, `reportPendingUsage`) that reports each usage record once, and `computeOverage`. Rows are claimed with a lease and sent outside any transaction; Stripe's refusal of an identifier it already holds ends a row as sent; credential, permission, meter and unrecognised errors leave rows pending and throw `UsageReportingBlockedError`; monthly subscriptions only

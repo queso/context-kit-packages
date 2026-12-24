@@ -3,6 +3,7 @@ import { validateConfig } from "./config.js";
 import { createStripeClient, type StripeClientOptions } from "./stripe-client.js";
 import { ensureCustomer, getCustomerId, type CustomerDetails } from "./customers.js";
 import { getEntitlement } from "./entitlement.js";
+import { getBillingStatus } from "./status.js";
 import { syncSubscription } from "./subscriptions.js";
 import { createWebhookHandler, processEvent } from "./webhooks.js";
 import { enqueueUsage, reportPendingUsage, type UsageRecord } from "./usage.js";
@@ -25,6 +26,7 @@ export {
   type NoPlanEntitlement,
   type PlanEntitlement,
 } from "./entitlement.js";
+export { getBillingStatus, type BillingStatus } from "./status.js";
 export { syncSubscription, syncCustomerSubscriptions, type SyncResult } from "./subscriptions.js";
 export { createWebhookHandler, processEvent, processEventNotification, type EventOutcome, type WebhookHandlerOptions } from "./webhooks.js";
 export {
@@ -103,6 +105,8 @@ export function createBilling(options: CreateBillingOptions) {
     ensureCustomer: (subjectId: string, details?: CustomerDetails) => ensureCustomer(ctx, subjectId, details),
     getCustomerId: (subjectId: string) => getCustomerId(ctx.db, subjectId),
     getEntitlement: (subjectId: string) => getEntitlement(ctx, subjectId),
+    /** For the billing page: plan, subscription status, period, cancellation and grace. Local tables only. */
+    getBillingStatus: (subjectId: string) => getBillingStatus(ctx, subjectId),
     createCheckoutSession: (input: CheckoutInput) => createCheckoutSession(ctx, input),
     completeCheckout: (sessionId: string, expected: { subjectId: string }) => completeCheckout(ctx, sessionId, expected),
     createPortalSession: (input: { subjectId: string; returnUrl: string; configuration?: string }) =>
