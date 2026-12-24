@@ -181,6 +181,24 @@ Checkout renews subscriptions on the 1st of each month at 00:00 UTC (`anchorToMo
 await billing.completeCheckout(searchParams.session_id, { subjectId: String(account.id) });
 ```
 
+**Plan changes.** The Customer Portal cannot update a subscription that has a metered price, so the app changes plans itself. `previewPlanChange` gives the amount for a confirmation page, and `changePlan` makes the change:
+
+```ts
+const preview = await billing.previewPlanChange({ subjectId, plan: "team" });
+// { fromPlan: "pro", toPlan: "team", currency: "usd", prorationAmount: 2500, nextInvoiceTotal: 10400, nextInvoiceAt, subscriptionId }
+
+const { synced } = await billing.changePlan({ subjectId, plan: "team" });
+```
+
+- Upgrades and downgrades both apply at once. The unused time on the old plan is credited and the rest of the period on the new plan is charged, both on the next invoice (`proration_behavior: create_prorations`). A customer who upgrades is therefore not charged on the spot.
+- Only the plan's item changes. The metered overage item and the renewal date stay as they are.
+- **Usage already recorded is not re-rated.** Overage enqueued before an upgrade is still billed, also when the new plan would have included it. After a downgrade, units used before it are not billed again, but every unit after it counts against the smaller allowance.
+- `prorationAmount` is before tax, in cents, and negative for a downgrade. Stripe prorates by the second, so the billed amount can differ from the preview by a few cents.
+- A refused change throws `PlanChangeError` and changes nothing. `err.reason` is `unknown_plan`, `current_plan`, `no_active_subscription` (`err.status` says what the subscription is, for example `past_due`), or `unsupported_subscription` (several active subscriptions, a second licensed item, a subscription schedule, or a price with another interval).
+- A `past_due` subject has to pay first. A proration assumes the open invoice will be paid, so a downgrade would credit time that was never paid for.
+- `synced: false` means Stripe made the change but the local row could not be refreshed. The webhook refreshes it.
+- A subscription that is set to cancel at the end of its period still cancels after a plan change, and Stripe collects the prorations then.
+
 ## 5. Gate on the plan
 
 ```ts
@@ -304,6 +322,5 @@ Store it as `STRIPE_TEST_SECRET_KEY` in your secrets manager. To run the suite i
 
 ## Not built yet
 
-- Plan changes between paid plans (`previewPlanChange`, `changePlan`), needed because the portal cannot update a subscription with a metered price.
 - Handling the meter error thin events.
 - Storage for a customer-set spending cap. The app enforces its own cap (issue #7, section 3).

@@ -4,6 +4,7 @@ import type Stripe from "stripe";
 import { createStripeClient } from "../stripe-client";
 import { bootstrapCatalog, type Catalog } from "../bootstrap";
 import { createCheckoutSession } from "../checkout";
+import { changePlan, previewPlanChange } from "../plan-change";
 import { syncSubscription } from "../subscriptions";
 import { getEntitlement } from "../entitlement";
 import { enqueueUsage, isDuplicateIdentifierError, reportPendingUsage } from "../usage";
@@ -202,6 +203,32 @@ describe.skipIf(!enabled)("live Stripe sandbox", () => {
     await stripe().subscriptions.cancel(sub.id);
     await syncSubscription(ctx, sub.id);
     expect(await getEntitlement(ctx, subjectId)).toMatchObject({ plan: "free", paid: false, reason: "inactive" });
+  }, LONG);
+
+  test("a plan change bills what its preview said, and leaves the metered item and the anchor alone", async () => {
+    const p = await prices();
+    const ctx = await context();
+    const { subjectId, customerId } = await customerWithCard(ctx);
+    const sub = await subscribe(customerId, subjectId, p);
+    cleanups.push(() => stripe().subscriptions.cancel(sub.id));
+    await syncSubscription(ctx, sub.id);
+    const overageItem = sub.items.data.find((i) => i.price.id === p.overage)!;
+
+    const preview = await previewPlanChange(ctx, { subjectId, plan: "team" });
+    // A subscription a few seconds old: nearly the whole difference of the two prices.
+    expect(preview.prorationAmount).toBeGreaterThan(4_900);
+    expect(preview.prorationAmount).toBeLessThanOrEqual(5_000);
+
+    expect(await changePlan(ctx, { subjectId, plan: "team" })).toMatchObject({ fromPlan: "pro", toPlan: "team", synced: true });
+    expect(await getEntitlement(ctx, subjectId)).toMatchObject({ plan: "team", includedUnits: 750 });
+    const after = await stripe().subscriptions.retrieve(sub.id);
+    expect(after.billing_cycle_anchor).toBe(sub.billing_cycle_anchor);
+    expect(after.items.data.map((i) => i.price.id).sort()).toEqual([p.team!, p.overage!].sort());
+    expect(after.items.data.find((i) => i.price.id === p.overage)?.id).toBe(overageItem.id);
+
+    const pending = await stripe().invoiceItems.list({ customer: customerId, pending: true, limit: 100 });
+    const billed = pending.data.reduce((sum, i) => sum + i.amount, 0);
+    expect(Math.abs(billed - preview.prorationAmount)).toBeLessThanOrEqual(5);
   }, LONG);
 
   test("a reported overage event shows up once on the upcoming invoice, even when Stripe already held its identifier", async () => {

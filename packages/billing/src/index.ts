@@ -7,6 +7,7 @@ import { syncSubscription } from "./subscriptions.js";
 import { createWebhookHandler, processEvent } from "./webhooks.js";
 import { enqueueUsage, reportPendingUsage, type UsageRecord } from "./usage.js";
 import { createCheckoutSession, completeCheckout, createPortalSession, type CheckoutInput } from "./checkout.js";
+import { changePlan, previewPlanChange, type PlanChangeInput } from "./plan-change.js";
 import { reconcile } from "./reconcile.js";
 import type { BillingConfig, BillingContext, BillingDb } from "./types.js";
 
@@ -45,6 +46,15 @@ export {
   AlreadySubscribedError,
   type CheckoutInput,
 } from "./checkout.js";
+export {
+  previewPlanChange,
+  changePlan,
+  PlanChangeError,
+  type PlanChangeInput,
+  type PlanChangePreview,
+  type PlanChangeRefusal,
+  type PlanChangeResult,
+} from "./plan-change.js";
 export { reconcile, type ReconcileSummary } from "./reconcile.js";
 export { bootstrapCatalog, type Catalog, type BootstrapResult } from "./bootstrap.js";
 
@@ -93,6 +103,10 @@ export function createBilling(options: CreateBillingOptions) {
     completeCheckout: (sessionId: string, expected: { subjectId: string }) => completeCheckout(ctx, sessionId, expected),
     createPortalSession: (input: { subjectId: string; returnUrl: string; configuration?: string }) =>
       createPortalSession(ctx, input),
+    /** What a plan change would cost, for a confirmation page. */
+    previewPlanChange: (input: PlanChangeInput) => previewPlanChange(ctx, input),
+    /** Changes the plan now, prorated on the next invoice. Authorize the request first. */
+    changePlan: (input: PlanChangeInput) => changePlan(ctx, input),
     syncSubscription: (subscriptionId: string) => syncSubscription(ctx, subscriptionId),
     processEvent: (event: Stripe.Event) => processEvent(ctx, event),
     /** Pass `db: tx` to enqueue inside the transaction that writes your own usage record. */

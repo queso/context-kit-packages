@@ -90,6 +90,13 @@ export class FakeStripe {
   readonly meterEvents: Json[] = [];
   readonly checkoutSessions = new Map<string, Json>();
   readonly invoices = new Map<string, Json>();
+  /** Proration invoice items waiting for the next invoice, by subscription id. */
+  readonly pendingProrations = new Map<string, Json[]>();
+  /** How many lines a preview invoice embeds; the rest are only on its lines URL. */
+  previewLinesEmbedded = 10;
+  private readonly previewLines = new Map<string, Json[]>();
+  /** Stripe's clock, in unix seconds. Prorations are computed at this time. */
+  now = 1_768_435_200; // 2026-01-15T00:00:00Z
   private readonly idempotent = new Map<string, { status: number; body: Json }>();
   private readonly failures: {
     match: (r: RecordedRequest) => boolean;
@@ -285,6 +292,40 @@ export class FakeStripe {
     return customer;
   }
 
+  /**
+   * What an items update does to a subscription, as Stripe does it: an entry with
+   * an `id` changes that item, one without adds an item, and items not named stay.
+   * Returns the new items and the prorations, or an error for an unknown id or price.
+   */
+  private applyItems(sub: Json, updates: Json[], prorate: boolean): { items: Json[]; prorations: Json[] } | [number, Json] {
+    const items = clone((sub.items as { data: Json[] }).data);
+    const prorations: Json[] = [];
+    for (const update of updates) {
+      const price = this.prices.get(String(update.price));
+      if (!price) return notFound("price", String(update.price));
+      if (!update.id) {
+        items.push({ ...clone(items[0]!), id: nextId("si"), price: clone(price) });
+        continue;
+      }
+      const item = items.find((i) => i.id === update.id);
+      if (!item) return notFound("subscription_item", String(update.id));
+      const old = item.price as Json;
+      if (old.id === price.id) continue;
+      const [start, end] = [Number(item.current_period_start), Number(item.current_period_end)];
+      const left = (end - this.now) / (end - start);
+      if (prorate && sub.status !== "trialing") {
+        for (const [amount, text] of [
+          [-Math.round(Number(old.unit_amount) * left), "Unused time"],
+          [Math.round(Number(price.unit_amount) * left), "Remaining time"],
+        ] as const) {
+          prorations.push({ object: "line_item", id: nextId("il"), amount, currency: "usd", description: text, period: { start: this.now, end } });
+        }
+      }
+      item.price = clone(price);
+    }
+    return { items, prorations };
+  }
+
   readonly fetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
     const method = (init?.method ?? "GET").toUpperCase();
@@ -393,6 +434,58 @@ export class FakeStripe {
       const customer = this.customers.get(String(out.customer));
       if (expand.includes("customer") && customer) out.customer = clone(customer);
       return [200, out];
+    }
+    if (method === "POST" && (m = path.match(/^\/v1\/subscriptions\/([^/]+)$/))) {
+      const s = this.subscriptions.get(m[1]!);
+      if (!s) return notFound("subscription", m[1]!);
+      if (s.status === "canceled") {
+        return [400, { error: { type: "invalid_request_error", message: "A canceled subscription can only update its cancellation_details and metadata." } }];
+      }
+      const applied = this.applyItems(s, (params.items as Json[] | undefined) ?? [], params.proration_behavior !== "none");
+      if (Array.isArray(applied)) return applied;
+      (s.items as Json).data = applied.items;
+      this.pendingProrations.set(m[1]!, [...(this.pendingProrations.get(m[1]!) ?? []), ...applied.prorations]);
+      return [200, clone(s)];
+    }
+    if (method === "POST" && path === "/v1/invoices/create_preview") {
+      const s = this.subscriptions.get(String(params.subscription));
+      if (!s) return notFound("subscription", String(params.subscription));
+      const details = (params.subscription_details as Json | undefined) ?? {};
+      const applied = this.applyItems(s, (details.items as Json[] | undefined) ?? [], details.proration_behavior !== "none");
+      if (Array.isArray(applied)) return applied;
+      // Prorations of this preview are subscription item lines. Prorations left by an
+      // earlier update are invoice items already waiting for the next invoice.
+      const lines = [
+        ...(this.pendingProrations.get(String(s.id)) ?? []).map((l) => ({ ...l, parent: { type: "invoice_item_details", invoice_item_details: { proration: true } } })),
+        ...applied.prorations.map((l) => ({ ...l, parent: { type: "subscription_item_details", subscription_item_details: { proration: true } } })),
+        ...applied.items.map((i) => {
+          const price = i.price as Json;
+          const metered = (price.recurring as Json).usage_type === "metered";
+          return {
+            object: "line_item",
+            id: nextId("il"),
+            amount: metered ? 0 : Number(price.unit_amount),
+            currency: "usd",
+            parent: { type: "subscription_item_details", subscription_item_details: { proration: false } },
+          };
+        }),
+      ];
+      const invoice = clone(invoiceFixture) as Json;
+      const total = lines.reduce((sum, l) => sum + Number((l as Json).amount), 0);
+      const id = nextId("upcoming_in");
+      const embedded = lines.slice(0, this.previewLinesEmbedded);
+      this.previewLines.set(id, lines);
+      Object.assign(invoice, {
+        id,
+        currency: "usd",
+        total,
+        lines: { object: "list", data: embedded, has_more: embedded.length < lines.length, url: `/v1/invoices/${id}/lines` },
+      });
+      return [200, invoice];
+    }
+    if (method === "GET" && (m = path.match(/^\/v1\/invoices\/([^/]+)\/lines$/))) {
+      const lines = this.previewLines.get(m[1]!);
+      return lines ? [200, paginate(lines, params, path)] : notFound("invoice", m[1]!);
     }
     if (method === "GET" && path === "/v1/subscriptions") {
       const data = [...this.subscriptions.values()]

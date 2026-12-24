@@ -3,7 +3,7 @@ import type Stripe from "stripe";
 import { hasPlan, planForLookupKey } from "./config.js";
 import { billingLock } from "./locks.js";
 import { billingCustomer, billingSubscription } from "./schema/postgres.js";
-import type { BillingContext } from "./types.js";
+import type { BillingConfig, BillingContext } from "./types.js";
 
 export type SyncResult =
   | { outcome: "synced"; subjectId: string; subscriptionId: string }
@@ -18,14 +18,29 @@ const fromUnix = (s: number | null | undefined): Date | null =>
 const idOf = (v: string | { id: string } | null | undefined): string | null =>
   v == null ? null : typeof v === "string" ? v : v.id;
 
-function planKeyForPrice(ctx: BillingContext, price: Stripe.Price): string | null {
-  const byLookup = planForLookupKey(ctx.config, price.lookup_key);
+/** The plan a price belongs to, or null when it is not one of the config's plans. */
+export function planKeyForPrice(config: BillingConfig, price: Stripe.Price): string | null {
+  const byLookup = planForLookupKey(config, price.lookup_key);
   if (byLookup) return byLookup;
   // A grandfathered price lost its lookup key to a newer price. bootstrap and
   // price migrations tag every plan price with metadata.plan_key so it is still
   // recognised.
   const tagged = price.metadata?.plan_key;
-  return tagged && hasPlan(ctx.config, tagged) ? tagged : null;
+  return tagged && hasPlan(config, tagged) ? tagged : null;
+}
+
+/** Tells a subscription's licensed items (the plan) from its metered overage item. */
+export function splitItems(
+  config: BillingConfig,
+  sub: Stripe.Subscription
+): { licensed: Stripe.SubscriptionItem[]; overage: Stripe.SubscriptionItem | undefined } {
+  const items = sub.items.data;
+  // Prefer the configured lookup key. A single metered item with another key is
+  // taken as a grandfathered overage price; with several, none is guessed.
+  const metered = items.filter((i) => i.price.recurring?.usage_type === "metered");
+  const overage =
+    items.find((i) => i.price.lookup_key === config.overage.priceLookupKey) ?? (metered.length === 1 ? metered[0] : undefined);
+  return { licensed: items.filter((i) => i !== overage && i.price.recurring?.usage_type !== "metered"), overage };
 }
 
 /**
@@ -110,14 +125,8 @@ async function storeSubscription(
   if ("problem" in resolved) return { outcome: resolved.problem, subscriptionId: sub.id };
   const { subjectId } = resolved;
 
-  const items = sub.items.data;
-  // Prefer the configured lookup key. A single metered item with another key is
-  // taken as a grandfathered overage price; with several, none is guessed.
-  const metered = items.filter((i) => i.price.recurring?.usage_type === "metered");
-  const overageItem = items.find((i) => i.price.lookup_key === ctx.config.overage.priceLookupKey)
-    ?? (metered.length === 1 ? metered[0] : undefined);
   // Only a licensed item can be the base. With none, there is no plan.
-  const baseItem = items.find((i) => i !== overageItem && i.price.recurring?.usage_type !== "metered");
+  const { licensed: [baseItem], overage: overageItem } = splitItems(ctx.config, sub);
 
   const now = ctx.now?.() ?? new Date();
   // Only past_due has a grace period; unpaid gives no paid plan by design (#7).
@@ -128,7 +137,7 @@ async function storeSubscription(
     subjectId,
     stripeCustomerId: idOf(sub.customer) ?? "",
     status: sub.status,
-    planKey: baseItem ? planKeyForPrice(ctx, baseItem.price) : null,
+    planKey: baseItem ? planKeyForPrice(ctx.config, baseItem.price) : null,
     basePriceId: baseItem?.price.id ?? null,
     overagePriceId: overageItem?.price.id ?? null,
     billingInterval: baseItem?.price.recurring?.interval ?? overageItem?.price.recurring?.interval ?? null,

@@ -18,5 +18,6 @@ First release.
 - Webhook Route Handler with signature verification and an idempotent event store; payloads are never applied, objects are re-fetched
 - Meter-event outbox (`enqueueUsage`, `reportPendingUsage`) that reports each usage record once, and `computeOverage`. Rows are claimed with a lease and sent outside any transaction; Stripe's refusal of an identifier it already holds ends a row as sent; credential, permission, meter and unrecognised errors leave rows pending and throw `UsageReportingBlockedError`; monthly subscriptions only
 - Hosted Checkout (anchored to the 1st of the month, UTC), success-page fulfilment (`completeCheckout`) and Customer Portal sessions
+- `previewPlanChange` and `changePlan`: prorated upgrades and downgrades that apply at once and touch only the licensed item, with `PlanChangeError` for a change that is refused
 - `bootstrapCatalog` to create the meter, products and prices by lookup key
 - Offline tests (fake Stripe on Stripe's fixtures, PGlite), a stripe-mock request-shape suite, Postgres concurrency tests, and a live sandbox suite that runs when `STRIPE_TEST_SECRET_KEY` is set

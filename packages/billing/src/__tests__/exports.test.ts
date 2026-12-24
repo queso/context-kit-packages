@@ -16,6 +16,10 @@ describe("package entry point", () => {
       "bootstrapCatalog",
       "nextMonthStartUtc",
       "AlreadySubscribedError",
+      "UnknownPlanError",
+      "PlanChangeError",
+      "changePlan",
+      "previewPlanChange",
       "UsageReportingBlockedError",
       "isDuplicateIdentifierError",
     ]) {

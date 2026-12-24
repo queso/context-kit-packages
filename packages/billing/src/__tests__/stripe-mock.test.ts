@@ -3,6 +3,7 @@ import Stripe from "stripe";
 import { createStripeClient } from "../stripe-client";
 import { buildCheckoutParams } from "../checkout";
 import { buildMeterEventParams } from "../usage";
+import { buildPlanChangeParams, buildPlanPreviewParams } from "../plan-change";
 import { bootstrapCatalog } from "../bootstrap";
 import { testConfig } from "./helpers/config";
 
@@ -85,6 +86,18 @@ describe.skipIf(!enabled)("request shapes accepted by stripe-mock (Stripe's Open
   test("portal session", async () => {
     const session = await client().billingPortal.sessions.create({ customer: "cus_123", return_url: "https://app.test/b" });
     expect(session.object).toBe("billing_portal.session");
+  });
+
+  test("plan change: the preview, its lines, and the subscription update", async () => {
+    const preview = await client().invoices.createPreview(
+      buildPlanPreviewParams({ customer: "cus_123", subscription: "sub_123", itemId: "si_123", priceId: "price_team" })
+    );
+    expect(preview.object).toBe("invoice");
+    expect((await client().invoices.listLineItems("upcoming_in_123", { limit: 100 })).object).toBe("list");
+    const updated = await client().subscriptions.update("sub_123", buildPlanChangeParams("si_123", "price_team"), {
+      idempotencyKey: "context-kit-billing:plan:sub_123:price_team:1",
+    });
+    expect(updated.object).toBe("subscription");
   });
 
   test("meter event", async () => {

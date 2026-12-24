@@ -5,6 +5,7 @@ import { sql } from "drizzle-orm";
 import * as schema from "../schema/postgres";
 import { enqueueUsage, reportPendingUsage } from "../usage";
 import { processEvent } from "../webhooks";
+import { changePlan } from "../plan-change";
 import { syncSubscription } from "../subscriptions";
 import { FakeStripe } from "./helpers/fake-stripe";
 import { testConfig } from "./helpers/config";
@@ -194,6 +195,48 @@ describe.skipIf(!hasPostgres)("against a real Postgres server", () => {
     expect(row?.planKey).toBe("team");
     expect(retrieves).toBe(2);
   });
+
+  test("a second plan change waits for the first and is refused, so Stripe prorates once", async () => {
+    const db = await setup();
+    const fake = new FakeStripe();
+    fake.addPrice({ id: "price_pro", lookupKey: "test_pro_monthly" });
+    fake.addPrice({ id: "price_team", lookupKey: "test_team_monthly" });
+    fake.putCustomer("cus_1", { subject_id: "1" });
+    fake.putSubscription({ id: "sub_1", customer: "cus_1", status: "active", priceIds: ["price_pro"] });
+    await db.insert(schema.billingCustomer).values({ subjectId: "1", stripeCustomerId: "cus_1", livemode: false });
+
+    // The first update is held before Stripe applies it. Without the lock the
+    // second call reads the old plan in the meantime and sends its own update.
+    let updating!: () => void;
+    const updateStarted = new Promise<void>((r) => (updating = r));
+    let release!: () => void;
+    const hold = new Promise<void>((r) => (release = r));
+    const held = async (input: string | URL | Request, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        updating();
+        await hold;
+      }
+      return fake.fetch(input, init);
+    };
+    const Stripe = (await import("stripe")).default;
+    const stripe = (await import("../stripe-client")).createStripeClient("sk_test_fake", {
+      httpClient: Stripe.createFetchHttpClient(held as typeof fetch),
+      maxNetworkRetries: 0,
+    });
+    const ctx: BillingContext = { db, stripe, config: testConfig };
+
+    const first = changePlan(ctx, { subjectId: "1", plan: "team" });
+    await updateStarted;
+    const second = changePlan(ctx, { subjectId: "1", plan: "team" });
+    second.catch(() => {}); // asserted below
+    await waitForLockWaiter(db);
+    release();
+
+    expect(await first).toMatchObject({ toPlan: "team", synced: true });
+    await expect(second).rejects.toMatchObject({ reason: "current_plan" });
+    expect(fake.requests.filter((r) => r.method === "POST")).toHaveLength(1);
+  });
+
   // INSERT ... ON CONFLICT DO NOTHING waits for a conflicting uncommitted
   // insert, so the follow-up SELECT sees a committed row and never reports a
   // false "conflict".
