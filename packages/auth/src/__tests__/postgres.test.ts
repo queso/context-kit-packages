@@ -81,6 +81,8 @@ describe("postgres dialect", () => {
       const created = rows.filter((row) => row.email === email);
       expect(created).toHaveLength(1);
       expect(created[0]?.name).toBe("Test User");
-    }
+    },
+    // drizzle-kit creates the schema in this test, which can pass Bun's 5 seconds on a busy machine.
+    30_000
   );
 });

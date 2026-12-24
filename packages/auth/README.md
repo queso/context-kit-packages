@@ -48,7 +48,7 @@ Both are required. Generate the secret with `openssl rand -base64 32`. `BETTER_A
 
 `createAuth()` throws when either is missing, and `next build` and `bun test` both load the module that calls it:
 
-- For a build without the real values, such as a Docker image build, set placeholders. The server reads the real values when it starts. The same applies to `DATABASE_URL`, which context-kit requires in production and which `getDialect()` reads. The build does not connect to the database.
+- For a build without the real values, such as a Docker image build, set placeholders. The server reads the real values when it starts, so pass placeholders to the build step only and do not leave them in the final image. A server that starts with a placeholder secret signs sessions with a value anyone can read in your repository. The same applies to `DATABASE_URL`, which context-kit requires in production and which `getDialect()` reads. The build does not connect to the database.
 - For context-kit's tests, set them next to `DATABASE_URL` in `test/preload.ts`:
 
   ```ts

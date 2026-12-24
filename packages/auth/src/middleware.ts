@@ -88,7 +88,7 @@ export function createAuthMiddleware(
     });
     if (session) return NextResponse.next();
 
-    if (isAtOrBelow(pathname, "/api")) {
+    if (paths.some((path) => isAtOrBelow(path, "/api"))) {
       return new NextResponse(JSON.stringify({ error: "Unauthorized" }), {
         status: 401,
         headers: { "content-type": "application/json" },
@@ -98,7 +98,9 @@ export function createAuthMiddleware(
     // `_rsc` is Next's cache-busting parameter on client navigations.
     url.searchParams.delete("_rsc");
     const redirectUrl = new URL(signInPath, url.origin);
-    redirectUrl.searchParams.set("callbackUrl", `${pathname}${url.search}`);
+    // One leading slash: a browser reads "//host/path" as a URL on another host.
+    const callbackPath = pathname.replace(/^\/+/, "/");
+    redirectUrl.searchParams.set("callbackUrl", `${callbackPath}${url.search}`);
     return NextResponse.redirect(redirectUrl.toString(), 302);
   };
 }

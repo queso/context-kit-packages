@@ -101,9 +101,15 @@ describe("UserButton sign-out", () => {
     expect(push).not.toHaveBeenCalled();
   });
 
-  test("stays on the page when signing out fails", async () => {
-    signOut.mockResolvedValueOnce({ data: null as never, error: { status: 500 } });
-    await clickSignOut();
+  test.each([
+    ["answers with an error", () => signOut.mockResolvedValueOnce({ data: null as never, error: { status: 500 } })],
+    ["cannot be reached", () => signOut.mockRejectedValueOnce(new Error("Failed to fetch"))],
+  ])("says so and stays on the page when the server %s", async (_label, failOnce) => {
+    failOnce();
+    const onSignOut = mock(() => {});
+    await clickSignOut({ onSignOut });
+    expect((await screen.findByRole("alert")).textContent).toMatch(/could not sign out/i);
     expect(push).not.toHaveBeenCalled();
+    expect(onSignOut).not.toHaveBeenCalled();
   });
 });

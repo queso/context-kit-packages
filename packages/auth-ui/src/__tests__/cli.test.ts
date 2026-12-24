@@ -446,6 +446,27 @@ describe("--force flag and conflict handling", () => {
   });
 });
 
+describe("command-line flags", () => {
+  beforeEach(() => {
+    tmpDir = createTmpDir();
+    setupNextProject(tmpDir);
+  });
+
+  afterEach(() => {
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  test.each([
+    [["--no-sign-up"], ["sign-up/page.tsx"]],
+    [["--no-password-reset"], ["forgot-password/page.tsx", "reset-password/page.tsx"]],
+    [[], []],
+  ])("init %p skips %p", (flags, left) => {
+    const run = Bun.spawnSync([process.execPath, resolve(import.meta.dir, "../cli.ts"), "init", ...flags], { cwd: tmpDir });
+    expect(run.exitCode).toBe(0);
+    expect(ROUTE_FILES.filter((file) => !routeExists(tmpDir, "app", file))).toEqual(left);
+  });
+});
+
 describe("src/app detection", () => {
   beforeEach(() => {
     tmpDir = createTmpDir();

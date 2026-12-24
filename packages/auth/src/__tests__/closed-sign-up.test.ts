@@ -90,6 +90,21 @@ describe("createUser", () => {
     }
     expect(await testDb.select().from(schema.user).where(eq(schema.user.email, email))).toEqual([]);
   });
+
+  test("reports the first error when the user cannot be removed either", async () => {
+    const auth = createAuth(validConfig());
+    const { internalAdapter } = await auth.$context;
+    const { linkAccount, deleteUser } = internalAdapter;
+    internalAdapter.linkAccount = mock(() => Promise.reject(new Error("disk full")));
+    internalAdapter.deleteUser = mock(() => Promise.reject(new Error("connection lost")));
+    try {
+      await expect(createUser(auth, { email: uniqueEmail(), password: PASSWORD })).rejects.toThrow(
+        /Delete the user with id \S+ before retrying\. Cause: disk full/
+      );
+    } finally {
+      Object.assign(internalAdapter, { linkAccount, deleteUser });
+    }
+  });
 });
 
 describe("session expiry on the server", () => {

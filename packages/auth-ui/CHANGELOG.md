@@ -32,6 +32,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - The components can be imported from a Server Component. The build dropped the `"use client"` directive, so every page that `auth-ui init` wrote failed to render
 - `auth-ui init` wrote profile pages that imported components the package does not export
 - `ForgotPassword` calls `requestPasswordReset()`. Better Auth has no `forgetPassword()` endpoint anymore, so the form reported success and sent nothing
+- If signing out fails, `UserButton` keeps its menu open and says so. Before, it closed the menu and called `onSignOut` although the session was still active
 - If a form is submitted before JavaScript has loaded, the browser sends it with POST, so the password does not end up in the URL
 
 ## [0.1.0] - 2026-02-21

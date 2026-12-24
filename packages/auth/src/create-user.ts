@@ -46,7 +46,14 @@ export async function createUser(
   } catch (error) {
     // Without its credential account the user could never sign in, and the email
     // would be taken for the next attempt.
-    await internalAdapter.deleteUser(user.id);
+    try {
+      await internalAdapter.deleteUser(user.id);
+    } catch (cleanupError) {
+      throw new AggregateError(
+        [error, cleanupError],
+        `Could not store the password for ${email}, and could not remove the user again. Delete the user with id ${user.id} before retrying. Cause: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
     throw error;
   }
   return user;

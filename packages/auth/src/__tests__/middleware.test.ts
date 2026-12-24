@@ -266,6 +266,13 @@ describe("createAuthMiddleware route rules", () => {
   test("only paths under /api get a 401", async () => {
     expect((await run("/api")).status).toBe(401);
     expect((await run("/apiary")).status).toBe(302);
+    expect((await run("/%61pi/private")).status).toBe(401);
+  });
+
+  test("callbackUrl never starts with two slashes", async () => {
+    const response = await run("//evil.example/orders");
+    const location = new URL(response.headers.get("location") ?? "");
+    expect(location.searchParams.get("callbackUrl")).toBe("/evil.example/orders");
   });
 
   test("callbackUrl keeps the query and drops Next's _rsc parameter", async () => {

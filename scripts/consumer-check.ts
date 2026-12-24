@@ -106,7 +106,7 @@ async function packAndInstall() {
   rmSync(tarballs, { recursive: true, force: true });
   mkdirSync(tarballs, { recursive: true });
   await $`git clone --quiet --depth 1 --branch ${ref} ${repo} ${app}`;
-  console.log(`  context-kit ${(await $`git log -1 --format=${"%h %s"}`.cwd(app).text()).trim()}`);
+  console.log(`  context-kit ${(await $`git log -1 --format=${"%H %s"}`.cwd(app).text()).trim()}`);
   console.log(`  bun ${(await $`${bun} --version`.text()).trim()}, node ${(await $`node --version`.text()).trim()}`);
 
   for (const dir of ["auth", "auth-ui"]) {
@@ -198,6 +198,7 @@ export async function middleware(request: NextRequest) {
   documented("auth-ui", "bun run auth-ui init --no-sign-up --no-password-reset");
   check(existsSync(join(app, "app/sign-in/page.tsx")), "auth-ui init writes a sign-in page");
   check(!existsSync(join(app, "app/sign-up")), "auth-ui init --no-sign-up writes no sign-up page");
+  check(!existsSync(join(app, "app/forgot-password")), "auth-ui init --no-password-reset writes no forgot-password page");
 }
 
 async function migrateAndCreateUser(sql: SQL) {
@@ -237,6 +238,7 @@ async function buildApp() {
 }
 
 async function startServer(): Promise<Bun.Subprocess> {
+  writeFileSync(join(out, "server.log"), ""); // the child writes from the start without truncating
   const log = Bun.file(join(out, "server.log"));
   const server = Bun.spawn(["node", "node_modules/next/dist/bin/next", "start", "--port", String(port)], {
     cwd: app,
@@ -246,7 +248,7 @@ async function startServer(): Promise<Bun.Subprocess> {
   });
   for (let attempt = 0; attempt < 120; attempt++) {
     if (server.exitCode !== null) break;
-    const response = await fetch(`${origin}/api/health`).catch(() => null);
+    const response = await request("/api/health", { signal: AbortSignal.timeout(5_000) }).catch(() => null);
     if (response?.ok) return server;
     await Bun.sleep(500);
   }
@@ -254,9 +256,14 @@ async function startServer(): Promise<Bun.Subprocess> {
   throw new Error(`next start did not become healthy:\n${readFileSync(join(out, "server.log"), "utf8")}`);
 }
 
+/** `fetch` that fails instead of waiting forever on a server that accepts and never answers. */
+function request(path: string, init?: RequestInit): Promise<Response> {
+  return fetch(`${origin}${path}`, { signal: AbortSignal.timeout(15_000), ...init });
+}
+
 async function checkHttp() {
   console.log("\n== HTTP, signed out");
-  const signUp = await fetch(`${origin}/api/auth/sign-up/email`, {
+  const signUp = await request("/api/auth/sign-up/email", {
     method: "POST",
     headers: { "content-type": "application/json", origin },
     body: JSON.stringify({ email: "intruder@example.com", password: PASSWORD, name: "Intruder" }),
@@ -265,21 +272,21 @@ async function checkHttp() {
   check(signUp.status === 400 && refusal.code === "EMAIL_PASSWORD_SIGN_UP_DISABLED", `sign-up is refused by the server (400 ${refusal.code})`, refusal);
 
   for (const path of ["/dashboard?tab=a", "/%64ashboard"]) {
-    const page = await fetch(`${origin}${path}`, { redirect: "manual" });
+    const page = await request(path, { redirect: "manual" });
     const location = page.headers.get("location") ?? "";
     check(page.status === 302 && location.includes("/sign-in?callbackUrl="), `GET ${path} redirects (302 ${location})`, page.status);
   }
-  const api = await fetch(`${origin}/api/private`);
+  const api = await request("/api/private");
   check(
     api.status === 401 && api.headers.has("x-correlation-id"),
     "GET /api/private answers 401, with context-kit's own headers",
     api.status,
   );
-  const preflight = await fetch(`${origin}/api/private`, { method: "OPTIONS" });
+  const preflight = await request("/api/private", { method: "OPTIONS" });
   check(preflight.status === 204, "a CORS preflight is answered without a session", preflight.status);
-  const webhook = await fetch(`${origin}/api/webhooks/example`, { method: "POST", body: '{"id":1}' });
+  const webhook = await request("/api/webhooks/example", { method: "POST", body: '{"id":1}' });
   check(webhook.status === 200 && (await webhook.json()).received.id === 1, "POST /api/webhooks/example answers 200 without a session", webhook.status);
-  const signUpPage = await fetch(`${origin}/sign-up`);
+  const signUpPage = await request("/sign-up");
   check(signUpPage.status === 404, "GET /sign-up is a 404", signUpPage.status);
 }
 
@@ -388,6 +395,10 @@ async function checkBrowser() {
     await page.waitForURL(`${origin}/sign-in`);
     await page.goto(`${origin}/dashboard`);
     check(new URL(page.url()).pathname === "/sign-in", "signing out ends the session", page.url());
+
+    // Chrome logs the 401 of the wrong password as a console error.
+    const unexpected = problems.filter((problem) => !/the server responded with a status of 401/.test(problem));
+    check(unexpected.length === 0, "the whole run has no other console errors", unexpected);
   } catch (error) {
     const page = browser.contexts()[0]?.pages()[0];
     await page?.screenshot({ path: join(out, "failure.png") }).catch(() => {});

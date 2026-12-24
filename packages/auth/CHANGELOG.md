@@ -26,6 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The middleware's `callbackUrl` keeps the query string of the page the user asked for
 - A percent-encoded path such as `/%64ashboard` is matched against `protectedRoutes` in its decoded form too
 - A `protectedRoutes` RegExp with the `g` or `y` flag no longer lets every second request through
+- `callbackUrl` always starts with a single slash. Before, a path such as `//example.com/orders` was passed on as it came, which a browser reads as another host
 - A path such as `/apiary` is treated as a page, not as an API route
 - A social provider given as a function no longer throws "missing a valid clientId"
 
