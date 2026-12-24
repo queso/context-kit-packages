@@ -16,6 +16,7 @@
       },
       "dependencies": {
         "better-auth": "^1.7.32",
+        "zod": "^4.6.6",
       },
       "devDependencies": {
         "@libsql/client": "^0.18.0",

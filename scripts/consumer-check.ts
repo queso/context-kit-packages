@@ -88,6 +88,8 @@ const origin = `http://localhost:${port}`;
 const database = `consumer_check_${Date.now()}_${process.pid}`;
 const appDatabaseUrl = new URL(serverUrl);
 appDatabaseUrl.pathname = `/${database}`;
+// Database drivers prefer these over the path, and would use the original database.
+for (const name of ["dbname", "database"]) appDatabaseUrl.searchParams.delete(name);
 
 // NODE_ENV is left out on purpose: `next build` and `next start` set it, and the other
 // commands run as they would on a developer's machine.

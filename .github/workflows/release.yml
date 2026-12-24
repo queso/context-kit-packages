@@ -74,7 +74,7 @@ jobs:
             pull_request) tag="error-tracker-v$(jq -r .version packages/error-tracker/package.json)" ;;
           esac
 
-          if [[ ! "$tag" =~ ^([a-z0-9][a-z0-9-]*)-v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?)$ ]]; then
+          if [[ ! "$tag" =~ ^([a-z0-9][a-z0-9-]*)-v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
             echo "::error::Tag '$tag' is not of the form <package>-v<major>.<minor>.<patch>"
             exit 1
           fi

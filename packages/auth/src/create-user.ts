@@ -1,3 +1,4 @@
+import { z } from "zod";
 import type { AuthInstance, CreateUserInput, User } from "./types";
 
 /**
@@ -14,7 +15,8 @@ export async function createUser(
   input: CreateUserInput
 ): Promise<User> {
   const email = input.email.trim().toLowerCase();
-  if (!/^[^\s@]+@[^\s@]+$/.test(email)) {
+  // The same check as Better Auth's sign-in. A looser one would create users who cannot sign in.
+  if (!z.email().safeParse(email).success) {
     throw new Error(`"${input.email}" is not a valid email address.`);
   }
 

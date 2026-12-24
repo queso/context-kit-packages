@@ -47,7 +47,8 @@
     "test": "bun test"
   },
   "dependencies": {
-    "better-auth": "^1.7.32"
+    "better-auth": "^1.7.32",
+    "zod": "^4.6.6"
   },
   "peerDependencies": {
     "drizzle-orm": "^0.45.2",

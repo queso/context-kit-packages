@@ -30,3 +30,12 @@ export function resolveCallbackUrl(fallback: string): string {
   const requested = new URLSearchParams(window.location.search).get("callbackUrl");
   return toLocalPath(requested) ?? fallback;
 }
+
+/**
+ * The same destination as an absolute URL, for `signIn.social()`. Better Auth
+ * refuses some valid relative paths, such as `/files/a%2Fb`, with a 403.
+ */
+export function resolveSocialCallbackUrl(fallback: string): string {
+  const destination = resolveCallbackUrl(fallback);
+  return typeof window === "undefined" ? destination : new URL(destination, window.location.origin).href;
+}

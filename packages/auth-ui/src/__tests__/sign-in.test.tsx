@@ -550,7 +550,7 @@ describe("SignIn social providers", () => {
       expect(mockSignInSocial).toHaveBeenCalledTimes(1);
     });
     const arg = mockSignInSocial.mock.calls[0]?.[0] as Record<string, unknown> | undefined;
-    expect(arg?.callbackURL ?? arg?.callbackUrl).toBe("/dashboard");
+    expect(arg?.callbackURL).toBe(new URL("/dashboard", window.location.origin).href);
   });
 
   test("multiple providers each render a SocialButton", async () => {

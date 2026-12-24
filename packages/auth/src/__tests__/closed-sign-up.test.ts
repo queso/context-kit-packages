@@ -72,7 +72,9 @@ describe("createUser", () => {
     await createUser(auth, { email, password: PASSWORD, name: "Op" });
 
     await expect(createUser(auth, { email, password: PASSWORD })).rejects.toThrow(/already exists/);
-    await expect(createUser(auth, { email: "nope", password: PASSWORD })).rejects.toThrow(/not a valid email/);
+    for (const invalid of ["nope", "operator@localhost"]) {
+      await expect(createUser(auth, { email: invalid, password: PASSWORD })).rejects.toThrow(/not a valid email/);
+    }
     await expect(createUser(auth, { email: uniqueEmail(), password: "elevenchars" })).rejects.toThrow(/at least 12/);
     await expect(createUser(auth, { email: uniqueEmail(), password: "x".repeat(65) })).rejects.toThrow(/at most 64/);
   });

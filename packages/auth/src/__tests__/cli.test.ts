@@ -32,7 +32,8 @@ export const auth = createAuth({ db, dialect: "sqlite", disableSignUp: true });
   );
   await apply();
   client.close();
-});
+  // This writes a database file, which can pass Bun's 5 seconds when the disk is busy.
+}, 60_000);
 
 afterAll(() => rmSync(app, { recursive: true, force: true }));
 

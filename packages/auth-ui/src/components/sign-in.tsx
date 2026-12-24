@@ -6,7 +6,7 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { useRouter } from "next/navigation";
 import { useAuthContext } from "./auth-provider";
 import { signInSchema, type SignInFormValues } from "../lib/schemas";
-import { resolveCallbackUrl } from "../lib/callback-url";
+import { resolveCallbackUrl, resolveSocialCallbackUrl } from "../lib/callback-url";
 import { cn } from "../lib/utils";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -83,7 +83,7 @@ export function SignIn({
   const handleSocial = async (provider: string) => {
     try {
       const signIn = (client as { signIn: { social: Function } }).signIn;
-      await signIn.social({ provider, callbackURL: resolveCallbackUrl(callbackUrl) });
+      await signIn.social({ provider, callbackURL: resolveSocialCallbackUrl(callbackUrl) });
     } catch {
       setServerError("Something went wrong. Please try again.");
     }
