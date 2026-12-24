@@ -11,7 +11,7 @@ These packages are designed to be installed into a context-kit project (or any N
 | [`@context-kit/auth`](./packages/auth) | Authentication powered by Better Auth with Drizzle, pre-configured for Next.js App Router | 0.3.0 |
 | [`@context-kit/auth-ui`](./packages/auth-ui) | Pre-built auth UI components for Next.js App Router (forms, pages, router, CLI) | 0.2.0 |
 | [`@context-kit/error-tracker`](./packages/error-tracker) | Client-side error tracking with a self-hosted ingestion and query API, source map resolution and a CLI, stored in the app's own database via Drizzle | 0.1.0 |
-| `@context-kit/billing` | Stripe subscription management, webhook handling, and plan gating | Planned |
+| [`@context-kit/billing`](./packages/billing) | Stripe subscriptions, plan changes, the Customer Portal, metered overage, webhook handling and plan gating, stored in the app's own Postgres database via Drizzle. Its README has a [step-by-step guide](./packages/billing#adding-billing-to-a-nextjs-app) | 0.1.0 |
 
 Nothing is published to npm yet. Each package is released as a tarball attached to a [GitHub release](https://github.com/queso/context-kit-packages/releases), and each package's README has its install line. [docs/releasing.md](./docs/releasing.md) describes how to cut a release.
 
@@ -42,6 +42,7 @@ bun run typecheck
 bun run test
 bun run pack-check   # pack each package, install the tarball into an empty project, import every export
 bun run consumer-check   # install auth and auth-ui into a fresh context-kit clone and sign in; needs Chrome and DATABASE_URL pointing at a Postgres server
+bun run consumer-check:billing   # install billing into e2e/billing-app, migrate, build and call it; needs DATABASE_URL pointing at a Postgres server
 ```
 
 ## License

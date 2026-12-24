@@ -8,7 +8,7 @@ name: Release
 #                                         workflow artifact; no release is created
 #   workflow_dispatch, dry_run: false     create the release; must be run on the tag
 #                                         itself ("Use workflow from" = the tag)
-#   pull_request changing this workflow   dry run for error-tracker at its current
+#   pull_request changing this workflow   dry run for billing at its current
 #   or scripts/pack-check.ts              package.json version
 #
 # workflow_dispatch only works once this file is on the default branch, which is why
@@ -72,7 +72,7 @@ jobs:
           case "$EVENT" in
             push) tag="$GITHUB_REF_NAME" ;;
             workflow_dispatch) tag="$INPUT_TAG" ;;
-            pull_request) tag="error-tracker-v$(jq -r .version packages/error-tracker/package.json)" ;;
+            pull_request) tag="billing-v$(jq -r .version packages/billing/package.json)" ;;
           esac
 
           if [[ ! "$tag" =~ ^([a-z0-9][a-z0-9-]*)-v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
