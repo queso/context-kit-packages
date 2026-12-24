@@ -137,6 +137,52 @@ jobs:
             ${{ runner.temp }}/consumer-check/server.log
           if-no-files-found: ignore
 
+  consumer-check-billing:
+    name: Install billing in a Next.js app (Postgres)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgres:17@sha256:67f41722b7a8cbdb868a44a4995c846eddfdc2973bccb291ce937dce88ad5675
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.3"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build billing
+        run: bun --filter @context-kit/billing build
+
+      # Installs the billing tarball into e2e/billing-app (Next 16.4.6, TypeScript 7.0,
+      # drizzle-orm 0.45.3), migrates, builds and calls it. See scripts/consumer-check-billing.ts.
+      - name: Install the billing tarball in an app shaped like oktomerge
+        run: bun run consumer-check:billing
+        env:
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+
   test-postgres:
     name: Package tests (Postgres)
     runs-on: ubuntu-latest

@@ -1,0 +1,205 @@
+#!/usr/bin/env bun
+// Installs the packed billing tarball into a Next.js app shaped like oktomerge (Next 16.4.6,
+// TypeScript 7.0.x, drizzle-orm 0.45.3, one db/schema.ts), generates and applies the migration,
+// typechecks and builds the app, and calls it over HTTP. Run after `bun run build`.
+//
+//   DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres bun run consumer-check:billing
+//
+// Env:
+//   DATABASE_URL           Postgres server to use. A database is created on it for the run and
+//                          dropped afterwards; the one the URL names is not touched
+//   CONSUMER_CHECK_OUT     keep the app, tarball and server log here instead of a temp dir
+//   CONSUMER_CHECK_BUN     bun binary for the app's commands (default: bun from PATH)
+//
+// The app is e2e/billing-app. No request reaches Stripe: the keys below are placeholders.
+
+import { $, SQL } from "bun";
+import { createHmac } from "crypto";
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { createServer } from "net";
+import { tmpdir } from "os";
+import { join, resolve } from "path";
+
+const root = resolve(import.meta.dir, "..");
+const bun = process.env.CONSUMER_CHECK_BUN ?? "bun";
+const out = process.env.CONSUMER_CHECK_OUT
+  ? resolve(process.env.CONSUMER_CHECK_OUT)
+  : mkdtempSync(join(tmpdir(), "consumer-check-billing-"));
+const app = join(out, "app");
+const tarballs = join(out, "tarballs");
+
+const BILLING_TABLES = ["billing_customer", "billing_subscription", "billing_usage_report", "billing_webhook_event"];
+const WEBHOOK_SECRET = "whsec_consumer_check";
+
+const serverUrl = process.env.DATABASE_URL;
+if (!serverUrl || !/^postgres(ql)?:/.test(serverUrl)) {
+  console.error("DATABASE_URL must be a postgres:// or postgresql:// URL");
+  process.exit(2);
+}
+
+function check(condition: unknown, message: string, detail?: unknown): asserts condition {
+  if (!condition) throw new Error(detail === undefined ? message : `${message}\n  got: ${typeof detail === "string" ? detail : JSON.stringify(detail)}`);
+  console.log(`  ok   ${message}`);
+}
+
+function freePort(): Promise<number> {
+  return new Promise((done, fail) => {
+    const server = createServer();
+    server.once("error", fail);
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address() as { port: number };
+      server.close(() => done(port));
+    });
+  });
+}
+
+const port = await freePort();
+const origin = `http://localhost:${port}`;
+const database = `consumer_check_billing_${Date.now()}_${process.pid}`;
+const appDatabaseUrl = new URL(serverUrl);
+appDatabaseUrl.pathname = `/${database}`;
+// Database drivers prefer these over the path, and would use the original database.
+for (const name of ["dbname", "database"]) appDatabaseUrl.searchParams.delete(name);
+
+// Stripe variables of the machine running this never reach the app, so it cannot call Stripe
+// with a real key. The build gets none at all, because an app is usually built without them.
+const inherited = Object.fromEntries(
+  Object.entries(process.env).filter(([name]) => name !== "NODE_ENV" && !name.startsWith("STRIPE_"))
+) as Record<string, string>;
+const env = { ...inherited, DATABASE_URL: appDatabaseUrl.href, NEXT_TELEMETRY_DISABLED: "1" };
+const serverEnv = {
+  ...env,
+  STRIPE_SECRET_KEY: "rk_test_consumer_check_placeholder",
+  STRIPE_WEBHOOK_SECRET: WEBHOOK_SECRET,
+};
+
+async function packAndInstall() {
+  console.log("\n== Install into e2e/billing-app");
+  rmSync(app, { recursive: true, force: true });
+  rmSync(tarballs, { recursive: true, force: true });
+  mkdirSync(tarballs, { recursive: true });
+  cpSync(join(root, "e2e", "billing-app"), app, { recursive: true });
+  await $`bun pm pack --destination ${tarballs} --quiet`.cwd(join(root, "packages", "billing")).quiet();
+  const [file, ...more] = readdirSync(tarballs);
+  check(file && more.length === 0, `billing packs (${file})`);
+  await $`${bun} install`.cwd(app).env(env).quiet();
+  await $`${bun} add ${join(tarballs, file)}`.cwd(app).env(env).quiet();
+  check(true, `bun add ${file} with bun ${(await $`${bun} --version`.text()).trim()}`);
+
+  const installed = (name: string): string =>
+    JSON.parse(readFileSync(join(app, "node_modules", name, "package.json"), "utf8")).version;
+  // The versions the first consumer runs. A lockfile-less install must not drift off them.
+  for (const [name, wanted] of [
+    ["next", /^16\.4\.6$/],
+    ["typescript", /^7\.0\./],
+    ["drizzle-orm", /^0\.45\.3$/],
+  ] as const) {
+    check(wanted.test(installed(name)), `${name} ${installed(name)}`);
+  }
+  // Two copies would make the package's tables a different type from the app's own.
+  const copies = (await $`find node_modules -type d -path ${"*node_modules/drizzle-orm"}`.cwd(app).text()).split("\n").filter(Boolean);
+  check(copies.length === 1, "one copy of drizzle-orm is installed", copies);
+}
+
+async function migrate(sql: SQL) {
+  console.log("\n== Schema");
+  await $`${bun} run db:generate`.cwd(app).env(env).quiet();
+  const files = readdirSync(join(app, "db", "migrations")).filter((file) => file.endsWith(".sql"));
+  check(files.length === 1, "drizzle-kit generate writes one migration", files);
+  const created = [...readFileSync(join(app, "db", "migrations", files[0]!), "utf8").matchAll(/CREATE TABLE "([^"]+)"/g)]
+    .map((match) => match[1]!)
+    .sort();
+  check(created.join() === ["accounts", ...BILLING_TABLES].join(), `it creates the app's table and ${BILLING_TABLES.join(", ")}`, created);
+  await $`${bun} run db:migrate`.cwd(app).env(env).quiet();
+  const tables = await sql`select table_name from information_schema.tables where table_schema = 'public' and table_name like 'billing_%' order by 1`;
+  check(tables.map((row: { table_name: string }) => row.table_name).join() === BILLING_TABLES.join(), "drizzle-kit migrate applies it");
+}
+
+async function buildApp() {
+  console.log("\n== Build and typecheck, without Stripe variables");
+  for (const [label, script] of [
+    ["next build succeeds", "build"],
+    ["the app typechecks with TypeScript 7.0", "typecheck"],
+  ] as const) {
+    const run = await $`${bun} run ${script}`.cwd(app).env(env).nothrow().quiet();
+    check(run.exitCode === 0, label, `${run.stdout}${run.stderr}`);
+  }
+}
+
+async function startServer(): Promise<Bun.Subprocess> {
+  writeFileSync(join(out, "server.log"), "");
+  const log = Bun.file(join(out, "server.log"));
+  const server = Bun.spawn(["node", "node_modules/next/dist/bin/next", "start", "--port", String(port)], {
+    cwd: app,
+    env: serverEnv,
+    stdout: log,
+    stderr: log,
+  });
+  for (let attempt = 0; attempt < 120; attempt++) {
+    if (server.exitCode !== null) break;
+    const response = await fetch(`${origin}/billing`, { signal: AbortSignal.timeout(5_000) }).catch(() => null);
+    if (response?.ok) return server;
+    await Bun.sleep(500);
+  }
+  server.kill();
+  throw new Error("next start did not answer /billing");
+}
+
+function postEvent(event: Record<string, unknown>, secret: string): Promise<Response> {
+  const body = JSON.stringify(event);
+  const timestamp = Math.floor(Date.now() / 1000);
+  const signature = createHmac("sha256", secret).update(`${timestamp}.${body}`).digest("hex");
+  return fetch(`${origin}/api/billing/webhook`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "stripe-signature": `t=${timestamp},v1=${signature}` },
+    body,
+    signal: AbortSignal.timeout(15_000),
+  });
+}
+
+async function checkHttp(sql: SQL) {
+  console.log("\n== HTTP");
+  // An event type the package does not act on: it is verified and stored, and Stripe is not called.
+  const event = { id: "evt_consumer_check", object: "event", type: "customer.created", data: { object: { id: "cus_1", object: "customer" } } };
+  const forged = await postEvent(event, "whsec_someone_else");
+  check(forged.status === 400, "the webhook refuses a wrong signature (400)", forged.status);
+  const signed = await postEvent(event, WEBHOOK_SECRET);
+  check(signed.status === 200, "the webhook accepts a signed event (200)", signed.status);
+  const rows = await sql`select stripe_event_id from billing_webhook_event`;
+  check(rows.length === 1 && rows[0].stripe_event_id === event.id, "only the signed event is stored", rows);
+}
+
+const admin = new SQL(serverUrl);
+const sql = new SQL(appDatabaseUrl.href); // connects on its first query
+let server: Bun.Subprocess | undefined;
+let failure: unknown;
+try {
+  await admin.unsafe(`create database ${database}`);
+  await packAndInstall();
+  await migrate(sql);
+  await buildApp();
+  server = await startServer();
+  await checkHttp(sql);
+} catch (error) {
+  failure = error;
+} finally {
+  server?.kill();
+  await server?.exited;
+  await sql.close();
+  // If the server cannot be reached, `failure` already says so.
+  await admin.unsafe(`drop database if exists ${database} with (force)`).catch((error) => (failure ??= error));
+  await admin.close();
+}
+
+if (failure) {
+  const { stdout, stderr } = failure as { stdout?: Buffer; stderr?: Buffer };
+  console.error(`\nFAIL ${failure instanceof Error ? failure.message : String(failure)}`);
+  if (stdout || stderr) console.error(`${stdout ?? ""}${stderr ?? ""}`);
+  const log = await Bun.file(join(out, "server.log")).text().catch(() => "");
+  if (log) console.error(`\nServer log:\n${log.split("\n").slice(-40).join("\n")}`);
+  console.error(`\nconsumer-check:billing failed (output in ${out})`);
+  process.exit(1);
+}
+console.log(`\nconsumer-check:billing: ok${process.env.CONSUMER_CHECK_OUT ? ` (output in ${out})` : ""}`);
+if (!process.env.CONSUMER_CHECK_OUT) rmSync(out, { recursive: true, force: true });
+process.exit(0);

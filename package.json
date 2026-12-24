@@ -7,7 +7,8 @@
     "typecheck": "bun --filter './packages/*' typecheck",
     "test": "bun --filter './packages/*' test",
     "pack-check": "bun scripts/pack-check.ts",
-    "consumer-check": "bun scripts/consumer-check.ts"
+    "consumer-check": "bun scripts/consumer-check.ts",
+    "consumer-check:billing": "bun scripts/consumer-check-billing.ts"
   },
   "devDependencies": {
     "playwright-core": "^1.66.1"

@@ -21,6 +21,7 @@ bun --filter @context-kit/billing build       # build the billing package
 bun --filter @context-kit/billing test        # run billing tests (offline; see its README for stripe-mock, Postgres and live Stripe)
 bun run pack-check                            # after build: pack each package, install it into an empty project, import every export, typecheck with TypeScript 7
 bun run consumer-check                        # after build, needs DATABASE_URL (Postgres) and Chrome: install auth and auth-ui into a fresh context-kit clone and sign in
+bun run consumer-check:billing                # after build, needs DATABASE_URL (Postgres) and Node: install billing into e2e/billing-app, migrate, build and call it
 ```
 
 `scripts/consumer-check.ts` applies the setup steps from the auth and auth-ui READMEs and fails if a README no longer contains a step, so change both together.

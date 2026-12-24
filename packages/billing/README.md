@@ -16,9 +16,13 @@ Stripe API version: `2026-10-28.endive`, pinned to match stripe-node 23.1.0.
 
 ## Installation
 
-The package is not published to a registry yet (see "How apps consume it" in issue #7). Until it is, install a built tarball or a workspace link, and pin the exact version.
+```bash
+bun add https://github.com/queso/context-kit-packages/releases/download/billing-v0.1.0/context-kit-billing-0.1.0.tgz
+```
 
-Peer dependency: `drizzle-orm >= 0.41`. Postgres only.
+Each release attaches a tarball to a [GitHub release](https://github.com/queso/context-kit-packages/releases). The package is not on npm, so `bun add @context-kit/billing` does not work. To install a different version, change both version numbers in the URL.
+
+Peer dependency: `drizzle-orm` ^0.45.2, the same range as `@context-kit/auth`. Postgres only. Keep a single copy of `drizzle-orm` in your app: the package's tables must come from the same `drizzle-orm` your app's `db` was built with, or they do not typecheck against it.
 
 ## 1. Add the tables
 

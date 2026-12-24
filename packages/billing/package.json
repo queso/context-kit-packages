@@ -18,7 +18,9 @@
   },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
   ],
   "scripts": {
     "build": "tsup",
@@ -31,7 +33,7 @@
     "stripe": "23.1.0"
   },
   "peerDependencies": {
-    "drizzle-orm": ">=0.41.0"
+    "drizzle-orm": "^0.45.2"
   },
   "devDependencies": {
     "@electric-sql/pglite": "^0.5.12",

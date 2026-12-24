@@ -10,7 +10,7 @@ Nothing is published to npm. The workflow is `.github/workflows/release.yml`, an
 
 ## Cutting a release
 
-`<package>` below is the directory name under `packages/` (`auth`, `auth-ui`, `error-tracker`), and `<version>` is the new version.
+`<package>` below is the directory name under `packages/` (`auth`, `auth-ui`, `billing`, `error-tracker`), and `<version>` is the new version.
 
 1. On a branch, set `version` in `packages/<package>/package.json` to `<version>`.
 2. In `packages/<package>/CHANGELOG.md`, rename `## [Unreleased]` to `## [<version>] - <YYYY-MM-DD>`, or add that section. The workflow uses the section's text as the release notes and fails if the section is missing or empty.
@@ -27,6 +27,12 @@ Nothing is published to npm. The workflow is `.github/workflows/release.yml`, an
 
    ```bash
    DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres bun run consumer-check
+   ```
+
+   For billing, run its own consumer check, which needs a Postgres server and Node:
+
+   ```bash
+   DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres bun run consumer-check:billing
    ```
 
 5. Open a pull request and merge it once CI is green.
@@ -66,6 +72,8 @@ Nothing is published to npm. The workflow is `.github/workflows/release.yml`, an
 `scripts/consumer-check.ts` runs in CI on every pull request. It packs auth and auth-ui, installs both tarballs into a fresh clone of context-kit's `main`, and applies the steps from the two READMEs. It then generates and applies the migration, creates the first user with `context-kit-auth create-user`, typechecks and builds the app, serves it with Node, and signs in and out with Chrome. It fails if a README no longer contains a step it applies, or if a file it edits has changed in context-kit. A failure can therefore come from a change in context-kit rather than from the pull request. Set `CONTEXT_KIT_REF` to a branch or tag to test against another version.
 
 The files it adds to the app are in `e2e/context-kit`. The `consumer-check` workflow artifact has screenshots of the sign-in page and the server log.
+
+`scripts/consumer-check-billing.ts` does the same for billing with the app in `e2e/billing-app`, which has the versions and layout of the first app to use it: Next.js 16.4.6, TypeScript 7.0, drizzle-orm 0.45.3 and one `db/schema.ts`. It installs the tarball, checks that one copy of drizzle-orm is installed, generates and applies the migration, builds and typechecks the app without any Stripe variables, and posts a forged and a signed webhook event to the running app. It never calls Stripe.
 
 ## Tests in the release build
 

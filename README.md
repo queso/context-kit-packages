@@ -42,6 +42,7 @@ bun run typecheck
 bun run test
 bun run pack-check   # pack each package, install the tarball into an empty project, import every export
 bun run consumer-check   # install auth and auth-ui into a fresh context-kit clone and sign in; needs Chrome and DATABASE_URL pointing at a Postgres server
+bun run consumer-check:billing   # install billing into e2e/billing-app, migrate, build and call it; needs DATABASE_URL pointing at a Postgres server
 ```
 
 ## License
