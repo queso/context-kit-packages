@@ -24,4 +24,8 @@ export type SessionData = {
 
 export type AuthUIContextValue = {
   client: AuthClient;
+  /** Public sign-up is off: render no sign-up link, form or page. */
+  disableSignUp: boolean;
+  /** Password reset by email is off: render no link, form or page for it. */
+  disablePasswordReset: boolean;
 };

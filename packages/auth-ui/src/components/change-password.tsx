@@ -91,6 +91,7 @@ export function ChangePassword({ className, classNames, passwordRules }: ChangeP
       )}
 
       <form
+        method="post"
         onSubmit={handleSubmit(onSubmit)}
         className={classNames?.form}
         noValidate

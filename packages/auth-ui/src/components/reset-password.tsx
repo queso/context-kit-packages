@@ -96,6 +96,7 @@ export function ResetPassword({ passwordRules, className, classNames }: ResetPas
       )}
 
       <form
+        method="post"
         onSubmit={handleSubmit(onSubmit)}
         className={classNames?.form}
         noValidate

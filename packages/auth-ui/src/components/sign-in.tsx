@@ -6,6 +6,7 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { useRouter } from "next/navigation";
 import { useAuthContext } from "./auth-provider";
 import { signInSchema, type SignInFormValues } from "../lib/schemas";
+import { resolveCallbackUrl } from "../lib/callback-url";
 import { cn } from "../lib/utils";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -22,8 +23,21 @@ export type SignInProps = {
     socialButton?: string;
   };
   providers?: string[];
+  /**
+   * Where to go after signing in when the page URL has no `?callbackUrl=`.
+   * @default "/"
+   */
   callbackUrl?: string;
 };
+
+/** Only a rejected credential should tell the user their credentials are wrong. */
+function signInErrorMessage(status: number | undefined): string {
+  if (status === 429) return "Too many attempts. Wait a minute and try again.";
+  if (status === 403 || (status !== undefined && status >= 500)) {
+    return "Something went wrong. Please try again.";
+  }
+  return "Invalid email or password. Please try again.";
+}
 
 export function SignIn({
   className,
@@ -31,7 +45,7 @@ export function SignIn({
   providers,
   callbackUrl = "/",
 }: SignInProps) {
-  const { client } = useAuthContext();
+  const { client, disableSignUp, disablePasswordReset } = useAuthContext();
   const router = useRouter();
 
   const [serverError, setServerError] = React.useState<string | null>(null);
@@ -51,15 +65,16 @@ export function SignIn({
       const result = await signIn.email({
         email: values.email,
         password: values.password,
-        callbackURL: callbackUrl,
       });
 
       if (result?.error) {
-        setServerError("Invalid email or password. Please try again.");
+        setServerError(signInErrorMessage(result.error.status));
         return;
       }
 
-      router.push(callbackUrl);
+      router.push(resolveCallbackUrl(callbackUrl));
+      // Drop pages the router cached while signed out, such as redirects to here.
+      router.refresh();
     } catch {
       setServerError("Something went wrong. Please try again.");
     }
@@ -68,7 +83,7 @@ export function SignIn({
   const handleSocial = async (provider: string) => {
     try {
       const signIn = (client as { signIn: { social: Function } }).signIn;
-      await signIn.social({ provider, callbackURL: callbackUrl });
+      await signIn.social({ provider, callbackURL: resolveCallbackUrl(callbackUrl) });
     } catch {
       setServerError("Something went wrong. Please try again.");
     }
@@ -83,6 +98,9 @@ export function SignIn({
       )}
 
       <form
+        // If JavaScript has not loaded, the browser submits the form itself. POST
+        // keeps the password out of the URL.
+        method="post"
         onSubmit={handleSubmit(onSubmit)}
         className={classNames?.form}
         noValidate
@@ -154,19 +172,25 @@ export function SignIn({
         </div>
       )}
 
-      <div className="mt-4 text-sm text-center space-y-1">
-        <p>
-          <a href="/forgot-password" className="underline">
-            Forgot your password?
-          </a>
-        </p>
-        <p>
-          Don&apos;t have an account?{" "}
-          <a href="/sign-up" className="underline">
-            Create one
-          </a>
-        </p>
-      </div>
+      {!(disableSignUp && disablePasswordReset) && (
+        <div className="mt-4 text-sm text-center space-y-1">
+          {!disablePasswordReset && (
+            <p>
+              <a href="/forgot-password" className="underline">
+                Forgot your password?
+              </a>
+            </p>
+          )}
+          {!disableSignUp && (
+            <p>
+              Don&apos;t have an account?{" "}
+              <a href="/sign-up" className="underline">
+                Create one
+              </a>
+            </p>
+          )}
+        </div>
+      )}
     </div>
   );
 }
