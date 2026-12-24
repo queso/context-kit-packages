@@ -215,34 +215,56 @@ describe("generated file content — no providers", () => {
     expect(content).toContain("default");
   });
 
-  test("profile page is a one-line re-export of ProfilePage", async () => {
+  test("profile page is a one-line re-export of UserProfilePage", async () => {
     const { scaffold } = await import("../cli");
     await scaffold({ cwd: tmpDir });
     const content = readRoute(tmpDir, "app", "profile/page.tsx");
-    expect(content).toContain("ProfilePage");
+    expect(content).toContain("UserProfilePage");
     expect(content).toContain("@context-kit/auth-ui");
     expect(content).toContain("export");
     expect(content).toContain("default");
   });
 
-  test("profile/password page is a one-line re-export of ProfilePasswordPage", async () => {
+  test("profile/password page is a one-line re-export of ChangePasswordPage", async () => {
     const { scaffold } = await import("../cli");
     await scaffold({ cwd: tmpDir });
     const content = readRoute(tmpDir, "app", "profile/password/page.tsx");
-    expect(content).toContain("ProfilePasswordPage");
+    expect(content).toContain("ChangePasswordPage");
     expect(content).toContain("@context-kit/auth-ui");
     expect(content).toContain("export");
     expect(content).toContain("default");
   });
 
-  test("profile/sessions page is a one-line re-export of ProfileSessionsPage", async () => {
+  test("profile/sessions page is a one-line re-export of SessionManagementPage", async () => {
     const { scaffold } = await import("../cli");
     await scaffold({ cwd: tmpDir });
     const content = readRoute(tmpDir, "app", "profile/sessions/page.tsx");
-    expect(content).toContain("ProfileSessionsPage");
+    expect(content).toContain("SessionManagementPage");
     expect(content).toContain("@context-kit/auth-ui");
     expect(content).toContain("export");
     expect(content).toContain("default");
+  });
+
+  test("every re-exported component exists in the package", async () => {
+    const { scaffold } = await import("../cli");
+    const index = readFileSync(join(import.meta.dir, "../index.ts"), "utf-8");
+    const { written } = await scaffold({ cwd: tmpDir });
+    expect(written).toHaveLength(7);
+    for (const file of written) {
+      const name = readFileSync(file, "utf-8").match(/export \{ (\w+) as default \}/)?.[1];
+      expect(index).toContain(`export { ${name} }`);
+    }
+  });
+
+  test("signUp: false and passwordReset: false skip those pages", async () => {
+    const { scaffold } = await import("../cli");
+    const { written } = await scaffold({ cwd: tmpDir, signUp: false, passwordReset: false });
+    expect(written.map((file) => file.slice(join(tmpDir, "app").length + 1)).sort()).toEqual([
+      "profile/page.tsx",
+      "profile/password/page.tsx",
+      "profile/sessions/page.tsx",
+      "sign-in/page.tsx",
+    ]);
   });
 
   test("no file contains a providers prop when --providers is not set", async () => {
@@ -421,6 +443,27 @@ describe("--force flag and conflict handling", () => {
     const result = await scaffold({ cwd: tmpDir });
     expect(result.skipped).toHaveLength(1);
     expect(result.written).toHaveLength(6);
+  });
+});
+
+describe("command-line flags", () => {
+  beforeEach(() => {
+    tmpDir = createTmpDir();
+    setupNextProject(tmpDir);
+  });
+
+  afterEach(() => {
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  test.each([
+    [["--no-sign-up"], ["sign-up/page.tsx"]],
+    [["--no-password-reset"], ["forgot-password/page.tsx", "reset-password/page.tsx"]],
+    [[], []],
+  ])("init %p skips %p", (flags, left) => {
+    const run = Bun.spawnSync([process.execPath, resolve(import.meta.dir, "../cli.ts"), "init", ...flags], { cwd: tmpDir });
+    expect(run.exitCode).toBe(0);
+    expect(ROUTE_FILES.filter((file) => !routeExists(tmpDir, "app", file))).toEqual(left);
   });
 });
 

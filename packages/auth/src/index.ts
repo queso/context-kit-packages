@@ -1,11 +1,16 @@
 export { createAuth } from "./create-auth";
 export { toNextJsHandler } from "./handler";
-export { getSession, getUser } from "./session";
+export { createUser } from "./create-user";
+export { getSession, getUser, requireSession, requireUser } from "./session";
 
 export type {
   AuthConfig,
   AuthDialect,
   AuthInstance,
+  CreateUserInput,
+  MiddlewareConfig,
+  MiddlewareInit,
+  RequireSessionOptions,
   SessionData,
   PasswordRules,
   // Better Auth re-exports

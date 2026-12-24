@@ -3,12 +3,15 @@ import { resolve } from "path";
 import type { AuthDialect } from "../index";
 
 describe("barrel exports", () => {
-  test("index module exports createAuth, toNextJsHandler, getSession, getUser", async () => {
+  test("index module exports its server functions", async () => {
     const indexModule = await import("../index");
     expect(typeof indexModule.createAuth).toBe("function");
     expect(typeof indexModule.toNextJsHandler).toBe("function");
     expect(typeof indexModule.getSession).toBe("function");
     expect(typeof indexModule.getUser).toBe("function");
+    expect(typeof indexModule.requireSession).toBe("function");
+    expect(typeof indexModule.requireUser).toBe("function");
+    expect(typeof indexModule.createUser).toBe("function");
   });
 
   test("middleware module exports createAuthMiddleware", async () => {
@@ -44,7 +47,7 @@ describe("package.json subpath exports", () => {
   );
 
   test("drizzle-orm is a peer dependency", () => {
-    expect(pkg.peerDependencies["drizzle-orm"]).toBe(">=0.41.0");
+    expect(pkg.peerDependencies["drizzle-orm"]).toBe("^0.45.2");
   });
 });
 

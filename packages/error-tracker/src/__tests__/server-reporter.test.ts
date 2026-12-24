@@ -37,7 +37,15 @@ import {
   testDb,
 } from "./helpers";
 
-const SECRET = "sk_live_DO_NOT_STORE_7f3a9c";
+/**
+ * A made-up key of the given prefix. Assembled at runtime so the source holds
+ * no literal that secret scanners (GitHub push protection) take for a real key.
+ */
+function fakeKey(prefix: string, body = "FAKE0000fake1111FAKE2222"): string {
+  return [prefix, body].join("_");
+}
+
+const SECRET = fakeKey("sk_live", "DO_NOT_STORE_7f3a9c");
 
 beforeAll(async () => {
   await prepareTestDb();
@@ -387,13 +395,26 @@ describe("reportServerError", () => {
     }).reportServerError(new Error("staged"));
     expect((await readOnlyClientError()).environment).toBe("staging");
 
-    await resetClientErrors();
-    await createServerErrorReporter(sqliteConfig()).reportServerError(
-      new Error("defaulted")
-    );
-    expect((await readOnlyClientError()).environment).toBe(
-      process.env.NODE_ENV ?? "development"
-    );
+    // Next's types declare NODE_ENV read-only.
+    const env = process.env as Record<string, string | undefined>;
+    const previous = env.NODE_ENV;
+    try {
+      for (const [nodeEnv, expected] of [
+        ["sentinel", "sentinel"],
+        [undefined, "development"],
+      ] as const) {
+        if (nodeEnv === undefined) delete env.NODE_ENV;
+        else env.NODE_ENV = nodeEnv;
+        await resetClientErrors();
+        await createServerErrorReporter(sqliteConfig()).reportServerError(
+          new Error("defaulted")
+        );
+        expect((await readOnlyClientError()).environment).toBe(expected);
+      }
+    } finally {
+      if (previous === undefined) delete env.NODE_ENV;
+      else env.NODE_ENV = previous;
+    }
   });
 
   test("shares the table and counter logic with browser reports, keeping each row's source", async () => {
@@ -486,6 +507,21 @@ describe("a database that is down", () => {
       expect(line).not.toContain("lost");
       expect(line).not.toContain("\n");
     }
+  });
+
+  test("masks a credential the database error quotes in its log line", async () => {
+    const reporter = createServerErrorReporter({
+      db: {
+        insert() {
+          throw new Error(`auth failed for ${fakeKey("sk_test")}`);
+        },
+      } as unknown as ServerErrorReporterConfig["db"],
+      dialect: "sqlite",
+    });
+    await reporter.reportServerError(new Error("lost"));
+    expect(log.lines).toEqual([
+      "[error-tracker] failed to record server error: Error: auth failed for [redacted]",
+    ]);
   });
 
   test("logs the innermost cause of a wrapped driver error, on one line", async () => {
@@ -713,14 +749,6 @@ describe("server fingerprint", () => {
   });
 });
 
-/**
- * A made-up key of the given prefix. Assembled at runtime so the source holds
- * no literal that secret scanners (GitHub push protection) take for a real key.
- */
-function fakeKey(prefix: string, body = "FAKE0000fake1111FAKE2222"): string {
-  return [prefix, body].join("_");
-}
-
 describe("maskSecrets", () => {
   const KEYS = [
     fakeKey("sk_live"),
@@ -748,6 +776,22 @@ describe("maskSecrets", () => {
       "sent Authorization: Bearer [redacted] then failed"
     );
     expect(maskSecrets("bearer opaque-token-value")).toBe("bearer [redacted]");
+  });
+
+  test("masks a basic credential, and leaves the word in prose alone", () => {
+    const credential = Buffer.from("porter:hunter22").toString("base64");
+    expect(maskSecrets(`sent Authorization: Basic ${credential} then failed`)).toBe(
+      "sent Authorization: Basic [redacted] then failed"
+    );
+    expect(maskSecrets("Basic authentication failed")).toBe("Basic authentication failed");
+    expect(maskSecrets("Basic Authentication failed")).toBe("Basic Authentication failed");
+  });
+
+  test("masks a key with no digit when the prefix is specific enough", () => {
+    for (const prefix of ["sk_live", "rk_test", "whsec", "ghp", "github_pat"]) {
+      const key = fakeKey(prefix, "FAKEfakeFAKEfakeFAKE");
+      expect(maskSecrets(`bad key ${key}.`)).toBe("bad key [redacted].");
+    }
   });
 
   test("masks a JWT", () => {

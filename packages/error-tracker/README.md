@@ -6,7 +6,7 @@ Error tracking for Next.js App Router apps. Captures React render crashes, unhan
 
 - **Error Boundary** - React component that catches render errors and reports them
 - **Global Error Listeners** - Captures `window.onerror` and `unhandledrejection` events
-- **Fire-and-Forget Reporter** - Non-blocking error reporting with loop prevention, bounded by a 5 second request timeout where the browser supports `AbortSignal.timeout`
+- **Fire-and-Forget Reporter** - Non-blocking error reporting with loop prevention, bounded by a 5 second request timeout where the browser supports `AbortSignal.timeout`. Requests use `keepalive`, so a report sent during navigation or tab close can keep going after the page is gone. Delivery is best-effort: a timeout or a failed retry still loses the report
 - **Server Ingestion** - Route handler that validates, fingerprints, and upserts errors
 - **Drizzle Schema Modules** - One `client_error` table, shipped for SQLite and Postgres, re-exported from your own schema file
 - **Source Map Resolution** - Resolves minified stack traces on the server using build-time source maps
@@ -19,9 +19,13 @@ Error tracking for Next.js App Router apps. Captures React render crashes, unhan
 
 ## Installation
 
+The first release of this package is still pending. It will attach a tarball to a [GitHub release](https://github.com/queso/context-kit-packages/releases), and the install command will have this form, with the released version in both places:
+
 ```bash
-bun add @context-kit/error-tracker
+bun add https://github.com/queso/context-kit-packages/releases/download/error-tracker-v<version>/context-kit-error-tracker-<version>.tgz
 ```
+
+The package is not on npm, so `bun add @context-kit/error-tracker` does not work.
 
 ### Peer Dependencies
 
@@ -243,7 +247,7 @@ For a server error: the error's name and message (stored together as `Name: mess
 The error's own message and stack are cleaned before they are stored:
 
 - **Drizzle query errors.** A failed query throws an error whose message is `Failed query: <statement>` followed by `params: <every bound value>`, which would put row values such as emails and customer ids into the table. The parameter list is dropped from the message and the stack, and the root cause is appended, so the stored message reads `Failed query: insert into ... [cause: duplicate key value violates unique constraint "users_email_key"]`. The same failing statement with different values is one row.
-- **Credential-shaped strings** are replaced with `[redacted]` in the message, the stack, a caller-supplied `route` and the `tag`: `Bearer <token>`, JWTs, and keys with the prefixes `sk_`, `rk_`, `pk_`, `whsec_`, `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_` and `github_pat_` (16 or more characters after the prefix, at least one a digit). The list is `REDACTION_PATTERNS`, exported from `@context-kit/error-tracker/server`, and `maskSecrets(text)` applies it. Masking runs before fingerprinting, so one error carrying two different tokens is one row.
+- **Credential-shaped strings** are replaced with `[redacted]` in the message, the stack, a caller-supplied `route` and the `tag`: `Bearer <token>`, `Basic <base64>`, JWTs, and keys with the prefixes `sk_`, `rk_`, `pk_`, `whsec_`, `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_` and `github_pat_` (16 or more characters after the prefix; after a bare `sk_`, `rk_` or `pk_`, at least one a digit). The reporter's own log lines are masked the same way. The list is `REDACTION_PATTERNS`, exported from `@context-kit/error-tracker/server`, and `maskSecrets(text)` applies it. Masking runs before fingerprinting, so one error carrying two different tokens is one row.
 
 Masking is a net, not a guarantee. A secret in any other shape, such as a password in a connection string, a provider's key with a different prefix, or a value your own code interpolates into a message, is stored as it appears. Do not rely on it in place of keeping secrets out of error messages.
 

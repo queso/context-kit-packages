@@ -4,9 +4,9 @@ All notable changes to `@context-kit/error-tracker` will be documented in this f
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [0.2.0] - 2026-11-14
+## [0.2.0] - 2026-12-24
 
-Records server-side errors.
+Records server-side errors, and makes browser reports survive page unload.
 
 ### Migration required
 
@@ -20,7 +20,7 @@ The `client_error` table gains four columns and an index. After upgrading, run `
 - A server row stores the error's name and message as `Name: message`, its stack, the route pattern (Next's `routePath`, never the concrete path or its query string), the HTTP method, and a tag (Next's `routeType` from `onRequestError`, or the caller's tag). Request headers, cookies, bodies and environment values are never read or stored. `route` is capped at 512 characters, `tag` at 128, and a query string or fragment in a caller-supplied `route` is dropped
 - A thrown value that is not an Error is never serialized: primitives are stored as they are, and an object is stored as `non-Error object thrown with keys: ...` (top-level keys only)
 - A Drizzle query error is stored as its statement plus its root cause's message (`Failed query: <sql> [cause: ...]`), with the bound parameters dropped from the message and the stack. The cause's class name is left out because a production bundle minifies it
-- Credential-shaped strings are masked as `[redacted]` in a server error's message, stack, route and tag before it is fingerprinted and stored: `Bearer` tokens, JWTs, and keys prefixed `sk_`, `rk_`, `pk_`, `whsec_`, `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_` or `github_pat_`. The patterns are exported as `REDACTION_PATTERNS`, and `maskSecrets(text)` applies them. This is a net, not a guarantee
+- Credential-shaped strings are masked as `[redacted]` in a server error's message, stack, route and tag before it is fingerprinted and stored, and in the reporter's own log lines: `Bearer` and `Basic` credentials, JWTs, and keys prefixed `sk_`, `rk_`, `pk_`, `whsec_`, `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_` or `github_pat_`. The patterns are exported as `REDACTION_PATTERNS`, and `maskSecrets(text)` applies them. This is a net, not a guarantee
 - Reporting never throws into the caller. Each report waits at most `timeoutMs` (default 2000) for the database; a failed or timed-out write loses that report
 - A breaker: after 3 consecutive failed writes, reports are skipped for 30 seconds and return at once, then one write is tried and a success resumes reporting. Configurable with `breaker: { failures, cooldownMs }`. Only database outcomes count toward it. Only the first failure of a streak, the breaker opening and the breaker closing are logged, one line each, and a failure line carries the database error's root cause, never the statement or its parameters
 - `source`, `route`, `method` and `tag` columns in both schema modules, and the `client_error_source_idx` index
@@ -34,6 +34,12 @@ The `client_error` table gains four columns and an index. After upgrading, run `
 
 - Query endpoint rows carry `source`, `route`, `method` and `tag`
 - `error-tracker resolve` with a missing fingerprint now prints `Error: resolve expects one fingerprint` and the usage text, and an unexpected extra argument is a usage error
+
+### Fixed
+
+- Reports sent while the page unloads or navigates now get a chance to arrive: the reporter sends with `fetch(..., { keepalive: true })`, which lets the request continue after the page is gone. Delivery is still best-effort
+- If the browser rejects the keepalive request (in-flight keepalive bodies are limited to 64 KB in total), the reporter retries once without `keepalive`. Timeouts are not retried
+- The reporter truncates `message` (2,000 characters), `url` (2,048), `userAgent` (1,024) and `environment` (64) before sending, matching the server's stored caps. If the encoded body still exceeds 64 KB, which multi-byte or escaped characters can cause, it drops `componentStack` and then `stack`, so a report never hits the server's 64 KB body limit
 
 ### Known limitations
 

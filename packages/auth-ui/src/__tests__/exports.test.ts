@@ -51,7 +51,7 @@ describe("package.json", () => {
     expect(exports["./cli"]).toBeDefined();
   });
 
-  test("peerDependencies includes react >=18, next >=14, @context-kit/auth >=0.1.0", () => {
+  test("peerDependencies includes react >=18, next >=14, @context-kit/auth ^0.3.0", () => {
     pkg = readJson("package.json");
     const peers = pkg.peerDependencies as Record<string, string>;
     expect(peers).toBeDefined();
@@ -60,17 +60,17 @@ describe("package.json", () => {
     expect(peers["next"]).toBeDefined();
     expect(peers["next"]).toMatch(/>=14/);
     expect(peers["@context-kit/auth"]).toBeDefined();
-    expect(peers["@context-kit/auth"]).toMatch(/>=0\.1\.0/);
+    expect(peers["@context-kit/auth"]).toMatch(/\^0\.3\.0/);
   });
 
-  test("dependencies includes react-hook-form, zod, radix-ui packages, cva, clsx, tailwind-merge, lucide-react", () => {
+  test("dependencies includes react-hook-form, zod, radix-ui packages, cva, clsx, tailwind-merge", () => {
     pkg = readJson("package.json");
     const deps = pkg.dependencies as Record<string, string>;
     expect(deps).toBeDefined();
     expect(deps["react-hook-form"]).toBeDefined();
     expect(deps["react-hook-form"]).toMatch(/^\^7/);
     expect(deps["zod"]).toBeDefined();
-    expect(deps["zod"]).toMatch(/^\^3/);
+    expect(deps["zod"]).toMatch(/^\^4/);
     expect(deps["@radix-ui/react-avatar"]).toBeDefined();
     expect(deps["@radix-ui/react-dropdown-menu"]).toBeDefined();
     expect(deps["@radix-ui/react-label"]).toBeDefined();
@@ -79,7 +79,6 @@ describe("package.json", () => {
     expect(deps["class-variance-authority"]).toBeDefined();
     expect(deps["clsx"]).toBeDefined();
     expect(deps["tailwind-merge"]).toBeDefined();
-    expect(deps["lucide-react"]).toBeDefined();
   });
 
   test("devDependencies includes tsup, typescript, @types/react, @types/bun, react, next, @context-kit/auth, @testing-library/react, @testing-library/jest-dom, happy-dom", () => {

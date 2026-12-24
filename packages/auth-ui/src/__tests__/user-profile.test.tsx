@@ -51,9 +51,12 @@ mock.module("@context-kit/auth/client", () => ({
 
 const mockPush = mock(() => {});
 const mockReplace = mock(() => {});
-const mockUseRouter = mock(() => ({ push: mockPush, replace: mockReplace, back: mock(() => {}) }));
+const mockUseRouter = mock(() => ({ push: mockPush, replace: mockReplace, back: mock(() => {}), refresh: mock(() => {}) }));
 
 mock.module("next/navigation", () => ({
+  notFound: () => {
+    throw new Error("NEXT_HTTP_ERROR_FALLBACK;404");
+  },
   useRouter: mockUseRouter,
   useSearchParams: mock(() => ({ get: () => null })),
   usePathname: mock(() => "/profile"),

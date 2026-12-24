@@ -91,10 +91,14 @@ const DRIZZLE_QUERY_RE = /^Failed query: ([\s\S]*?)\nparams: [\s\S]*$/;
 /** How many top frames contribute their function names to the fingerprint. */
 const FINGERPRINT_FRAMES = 3;
 
-/** Writes one line to the server log; a broken console must not throw either. */
+/**
+ * Writes one line to the server log, masked like the stored row: a database
+ * error can quote a connection string or a token. A broken console must not
+ * throw either.
+ */
 function log(line: string): void {
   try {
-    console.error(`[error-tracker] ${line}`);
+    console.error(`[error-tracker] ${maskSecrets(line)}`);
   } catch {
     // Nothing left to tell.
   }

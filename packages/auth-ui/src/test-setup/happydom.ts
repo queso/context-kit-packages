@@ -1,7 +1,7 @@
 import { Window } from "happy-dom";
 import { afterEach } from "bun:test";
 
-const window = new Window();
+const window = new Window({ url: "http://localhost:3000/" });
 const document = window.document;
 
 // Set globals for browser-like test environment FIRST, before any

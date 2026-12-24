@@ -189,6 +189,7 @@ describe("postgres dialect", () => {
         expect(rows[0]?.source).toBe("server");
         expect(rows[0]?.route).toBe("/api/x");
         expect(rows[0]?.method).toBe("POST");
+        // The labels stay those of the first report; a repeat only counts.
         expect(rows[0]?.tag).toBe("route");
         expect(rows[0]?.occurrences).toBe(2);
 
