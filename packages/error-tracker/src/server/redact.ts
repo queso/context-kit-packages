@@ -8,7 +8,7 @@ export const MASK = "[redacted]";
 
 /**
  * The patterns `maskSecrets` replaces, in order. Each match becomes
- * `[redacted]`; for `Bearer` and `Basic`, the scheme word is kept.
+ * `[redacted]`; a pattern's first group is text to keep in front of it.
  *
  * Prefixed keys must have at least 16 characters after the prefix. Where the
  * prefix alone could start an ordinary identifier, such as the constraint
@@ -17,8 +17,15 @@ export const MASK = "[redacted]";
  * enough to match without one.
  */
 export const REDACTION_PATTERNS: readonly RegExp[] = [
+  // The user and password in a URL such as `postgres://user:password@host/db`,
+  // or a lone user or token before the `@`. First, because a key masked inside
+  // a password would hide the rest of it. A password may hold `/`, `?`, `#`
+  // or `@` unescaped. A port followed by a path, as in
+  // `http://localhost:3000/@scope`, is not a password. Not caught: a password
+  // holding whitespace, a double quote, a backquote or any of `<>{}[]|\^`.
+  /(:\/\/)(?:[^\s"`<>{}[\]|\\^:/?#@]*:(?!\d{1,5}[/?#])(?:(?!:\/\/)[^\s"`<>{}[\]|\\^])+|[^\s"`<>{}[\]|\\^:/?#@]+)(?=@)/g,
   // `Authorization: Bearer <anything up to whitespace>`
-  /\b(Bearer)\s+[A-Za-z0-9._~+/=-]+/gi,
+  /\b(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi,
   // `Authorization: Basic <base64 of user:password>`, the scheme in any case.
   // A word is masked when either holds:
   // - It is base64 with a `:` in the decoded text, which every valid
@@ -34,7 +41,7 @@ export const REDACTION_PATTERNS: readonly RegExp[] = [
   // empty user name whose base64 is `O` and then lower-case letters, and one
   // with other text between it and the scheme. An ordinary word that happens
   // to fit is masked.
-  /\b([Bb][Aa][Ss][Ii][Cc])\s+(?:(?=(?:[\w+/-]{4})*(?:[\w+/-][DTjz][o-r]|[\w+/-]{2}[AEIMQUYcgkosw048]6))|(?=(?:[\w+/-]{4})+O[g-v])|(?=O[g-v][\w+/-]*[A-Z0-9+/=])|(?=[\w+/-]{8})(?=[\w+/-]*(?:[0-9+/=]|[a-z][A-Z])))[\w+/-]+={0,2}/g,
+  /\b([Bb][Aa][Ss][Ii][Cc]\s+)(?:(?=(?:[\w+/-]{4})*(?:[\w+/-][DTjz][o-r]|[\w+/-]{2}[AEIMQUYcgkosw048]6))|(?=(?:[\w+/-]{4})+O[g-v])|(?=O[g-v][\w+/-]*[A-Z0-9+/=])|(?=[\w+/-]{8})(?=[\w+/-]*(?:[0-9+/=]|[a-z][A-Z])))[\w+/-]+={0,2}/g,
   // JSON Web Tokens: base64url header and payload, optional signature.
   /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g,
   // Stripe keys that name their mode, webhook secrets, and GitHub tokens.
@@ -47,8 +54,8 @@ export const REDACTION_PATTERNS: readonly RegExp[] = [
 export function maskSecrets(text: string): string {
   let masked = text;
   for (const pattern of REDACTION_PATTERNS) {
-    masked = masked.replace(pattern, (match: string, scheme?: string) =>
-      typeof scheme === "string" ? `${scheme} ${MASK}` : MASK
+    masked = masked.replace(pattern, (match: string, kept?: string) =>
+      typeof kept === "string" ? kept + MASK : MASK
     );
   }
   return masked;

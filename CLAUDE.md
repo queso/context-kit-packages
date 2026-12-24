@@ -41,7 +41,7 @@ Releases are tarballs attached to GitHub releases, cut by pushing a `<package>-v
 |---------|------|--------|
 | `@context-kit/auth` | `packages/auth` | 0.3.0 — Better Auth + Drizzle, with a `context-kit-auth create-user` command |
 | `@context-kit/auth-ui` | `packages/auth-ui` | 0.2.0 — Auth UI components for Next.js App Router |
-| `@context-kit/error-tracker` | `packages/error-tracker` | 0.1.0 — Client-side error tracking with a self-hosted ingestion and query API, source map resolution and a CLI, stored in the app's own database via Drizzle |
+| `@context-kit/error-tracker` | `packages/error-tracker` | 0.2.0 — Browser and server error tracking with a self-hosted ingestion and query API, source map resolution and a CLI, stored in the app's own database via Drizzle |
 | `@context-kit/billing` | `packages/billing` | 0.1.0 — Stripe subscriptions, plan changes, Customer Portal, metered overage, webhooks and plan gating on Postgres via Drizzle |
 
 ## A(i)-Team Integration

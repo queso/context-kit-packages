@@ -240,7 +240,7 @@ function dropQueryParams(
 }
 
 /** Every character a match of `REDACTION_PATTERNS` can have in its secret part. */
-const TOKEN_CHAR_RE = /[\w.~+/=-]/;
+const TOKEN_CHAR_RE = /[^\s"`<>{}[\]|\\^]/;
 
 /**
  * Masks secrets, then caps. Only the first `max * 2` characters are scanned,
