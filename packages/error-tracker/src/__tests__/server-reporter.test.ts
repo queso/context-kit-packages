@@ -327,11 +327,11 @@ describe("reportServerError", () => {
 
   test("caps message, stack, route and tag lengths", async () => {
     const reporter = createServerErrorReporter(sqliteConfig());
-    const error = new Error("m".repeat(5_000));
-    error.stack = `Error: ${"s".repeat(20_000)}`;
+    const error = new Error("m ".repeat(2_500));
+    error.stack = `Error: ${"s ".repeat(10_000)}`;
     await reporter.reportServerError(error, {
-      route: `/${"r".repeat(5_000)}`,
-      tag: "t".repeat(1_000),
+      route: "/[r]".repeat(1_250),
+      tag: "t ".repeat(500),
     });
 
     const row = await readOnlyClientError();
@@ -787,6 +787,38 @@ describe("maskSecrets", () => {
     expect(maskSecrets("Basic Authentication failed")).toBe("Basic Authentication failed");
   });
 
+  test("masks a basic credential whatever the scheme's case", () => {
+    const credential = Buffer.from("user:password").toString("base64");
+    for (const scheme of ["BASIC", "basic", "bAsIc"]) {
+      expect(maskSecrets(`Authorization: ${scheme} ${credential} rejected`)).toBe(
+        `Authorization: ${scheme} [redacted] rejected`
+      );
+    }
+  });
+
+  test("masks a basic credential of any length", () => {
+    for (const pair of ["a:bc", "a:b", ":", ":pw", "a:", "ab:c", "abc:d", "me:secret", "alice:x"]) {
+      const credential = Buffer.from(pair).toString("base64");
+      expect(maskSecrets(`sent Basic ${credential} then`)).toBe("sent Basic [redacted] then");
+    }
+  });
+
+  test("leaves prose after the word basic alone in any case", () => {
+    for (const text of [
+      "Basic authentication failed",
+      "Basic Authentication failed",
+      "BASIC AUTHENTICATION FAILED",
+      "Basic AUTHENTICATION failed",
+      "Basic auth is off",
+      "Basic Operations and Basic Options",
+      "BASIC OPTIONS",
+      "basic plan required",
+      "Basic subscription expired",
+    ]) {
+      expect(maskSecrets(text)).toBe(text);
+    }
+  });
+
   test("masks a key with no digit when the prefix is specific enough", () => {
     for (const prefix of ["sk_live", "rk_test", "whsec", "ghp", "github_pat"]) {
       const key = fakeKey(prefix, "FAKEfakeFAKEfakeFAKE");
@@ -861,6 +893,86 @@ describe("masking stored server errors", () => {
   });
 });
 
+describe("a token that runs past the scan boundary", () => {
+  // The caps of the four callers; `clean` scans a multiple of each.
+  const CAPS = { tag: 128, route: 512, message: 2_000, stack: 10_000 };
+  type Field = keyof typeof CAPS;
+  const FIELDS = Object.keys(CAPS) as Field[];
+
+  const body = (length: number) => "FAKE0fake1".repeat(Math.ceil(length / 10)).slice(0, length);
+  /** One token per pattern: the text before the secret part, and the token of a given length. */
+  const TOKENS: Record<string, (length: number) => string> = {
+    bearer: (n) => `Bearer ${body(n)}`,
+    basic: (n) => `Basic ${body(n)}`,
+    jwt: (n) => `eyJ${body(20)}.eyJ${body(n)}.${body(43)}`,
+    "specific key": (n) => fakeKey("sk_live", body(n)),
+    "bare key": (n) => fakeKey("sk", `${"FAKEfake".repeat(Math.ceil(n / 8))}0`),
+  };
+
+  async function store(field: Field, text: string): Promise<string> {
+    const reporter = createServerErrorReporter(sqliteConfig());
+    const error = new Error(field === "message" ? text : "x");
+    error.stack = field === "stack" ? text : "Error: x";
+    await reporter.reportServerError(error, {
+      tag: field === "tag" ? text : undefined,
+      route: field === "route" ? text : undefined,
+    });
+    return (await readOnlyClientError())[field] ?? "";
+  }
+
+  test("the samples cover every pattern in REDACTION_PATTERNS", () => {
+    for (const pattern of REDACTION_PATTERNS) {
+      const matched = Object.values(TOKENS).some((token) => token(40).search(pattern) >= 0);
+      expect(`${pattern.source}: ${matched}`).toBe(`${pattern.source}: true`);
+    }
+  });
+
+  for (const [name, token] of Object.entries(TOKENS)) {
+    for (const field of FIELDS) {
+      test(`${name} in ${field}, starting inside the cap, leaves no piece`, async () => {
+        const stored = await store(field, `at ${token(CAPS[field] * 5)}`);
+        expect(stored).not.toMatch(/fake|eyJ/i);
+        expect(stored).toContain("[redacted]");
+        expect(stored.length).toBeLessThanOrEqual(CAPS[field]);
+      });
+
+      test(`${name} in ${field}, across the boundary after masked text shrank, leaves no piece`, async () => {
+        const cap = CAPS[field];
+        // The first token shrinks to `[redacted]`, which brings text from the
+        // end of the scan, where the second token is cut, inside the cap.
+        const first = `at ${token(cap + 40)}`;
+        for (const visible of [1, 5, 12, 30, 50]) {
+          await resetClientErrors();
+          const filler = " ".repeat(Math.max(1, cap * 2 - first.length - visible));
+          const stored = await store(field, `${first}${filler}${token(300)}`);
+          expect(stored).not.toMatch(/fake|eyJ/i);
+        }
+      });
+    }
+  }
+
+  test("a token across the final cut is masked before the cut", async () => {
+    for (const token of Object.values(TOKENS)) {
+      for (const visible of [1, 8, 20]) {
+        await resetClientErrors();
+        const stored = await store("tag", `${"- ".repeat(64).slice(0, 128 - visible)} ${token(40)}`);
+        expect(stored).not.toMatch(/fake|eyJ/i);
+      }
+    }
+  });
+
+  test("text cut at the boundary that ends in ordinary words is kept up to the cap", async () => {
+    const text = "worker lost ".repeat(1_000);
+    expect(await store("message", text)).toBe(`Error: ${text}`.slice(0, CAPS.message));
+  });
+
+  test("a value of 20 MB is cleaned in bounded time", async () => {
+    const started = performance.now();
+    await store("message", fakeKey("sk_live", "FAKE0".repeat(4_000_000)));
+    expect(performance.now() - started).toBeLessThan(1_000);
+  });
+});
+
 describe("Drizzle query errors", () => {
   const QUERY = 'insert into "users" ("email", "stripe_customer_id") values ($1, $2)';
   const queryError = (params: unknown[]) => {
@@ -926,15 +1038,46 @@ describe("Drizzle query errors", () => {
     expect(row.stack).toBe(`Error: Failed query: ${QUERY}\n    at insertUser (/srv/app/a.js:1:1)`);
   });
 
-  test("a rewritten stack keeps only its frames, even when a parameter looks like one", async () => {
-    const reporter = createServerErrorReporter(sqliteConfig());
-    const error = new DrizzleQueryError(QUERY, ["x\n    at fake (y)\nSECRET_PARAM", 2]);
-    error.stack = `Wrapped: ${error.message}\n    at insertUser (/srv/app/a.js:1:1)`;
-    await reporter.reportServerError(error);
+  test("a rewritten stack is stored as its cleaned header, since a parameter can end in lines that look like frames", async () => {
+    for (const param of [
+      "x\n    at fake (y)\nSECRET_PARAM",
+      "x\n    at SECRET_PARAM (/home/x.js:1:1)",
+      "x\n    at SECRET_PARAM@example.com",
+    ]) {
+      await resetClientErrors();
+      const reporter = createServerErrorReporter(sqliteConfig());
+      const error = new DrizzleQueryError(QUERY, [2, param]);
+      error.stack = `Wrapped: ${error.message}\n    at insertUser (/srv/app/a.js:1:1)`;
+      await reporter.reportServerError(error);
 
-    expect((await readOnlyClientError()).stack).toBe(
-      `Error: Failed query: ${QUERY}\n    at insertUser (/srv/app/a.js:1:1)`
-    );
+      const row = await readOnlyClientError();
+      expect(row.stack).toBe(`Error: Failed query: ${QUERY}`);
+      expect(JSON.stringify(row)).not.toContain("SECRET_PARAM");
+    }
+  });
+
+  test("a value Postgres quotes in the cause is dropped, so different values are one row", async () => {
+    const reporter = createServerErrorReporter(sqliteConfig());
+    const cases: [(value: string) => string, string][] = [
+      [(v) => `invalid input syntax for type uuid: "${v}"`, "invalid input syntax for type uuid: [value]"],
+      [(v) => `invalid input value for enum plan: "${v}"`, "invalid input value for enum plan: [value]"],
+      [(v) => `value "${v}" is out of range for type integer`, "value [value] is out of range for type integer"],
+    ];
+    for (const [message, stored] of cases) {
+      await resetClientErrors();
+      for (const value of ["alice@example.com", 'bob "b" smith', "carol\nsecond line"]) {
+        // One statement and one throw site; only the value differs.
+        const error = new DrizzleQueryError(QUERY, [value], new Error(message(value)));
+        error.stack = `Error: ${error.message}\n    at insertUser (/srv/app/a.js:1:1)`;
+        await reporter.reportServerError(error);
+      }
+      const rows = await readClientErrors();
+      const text = JSON.stringify(rows);
+      for (const planted of ["alice", "bob", "smith", "carol"]) expect(text).not.toContain(planted);
+      expect(rows.map((row) => row.message)).toContain(
+        `Error: Failed query: ${QUERY} [cause: ${stored}]`
+      );
+    }
   });
 
   test("a real query failure through Drizzle stores no bound values", async () => {

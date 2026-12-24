@@ -4,7 +4,7 @@
  * stored as it appears.
  */
 
-const MASK = "[redacted]";
+export const MASK = "[redacted]";
 
 /**
  * The patterns `maskSecrets` replaces, in order. Each match becomes
@@ -19,9 +19,22 @@ const MASK = "[redacted]";
 export const REDACTION_PATTERNS: readonly RegExp[] = [
   // `Authorization: Bearer <anything up to whitespace>`
   /\b(Bearer)\s+[A-Za-z0-9._~+/=-]+/gi,
-  // `Authorization: Basic <base64 of user:password>`. Needs an upper-case letter, digit,
-  // `+`, `/` or `=` after the first character, so prose such as "Basic authentication" is kept.
-  /\b([Bb]asic)\s+(?=[A-Za-z0-9+/]+[A-Z0-9+/=])[A-Za-z0-9+/]{8,}={0,2}/g,
+  // `Authorization: Basic <base64 of user:password>`, the scheme in any case.
+  // A word is masked when either holds:
+  // - It is base64 with a `:` in the decoded text, which every valid
+  //   credential has, however short. The colon is `O[g-v]`, `?[DTjz][o-r]` or
+  //   `??[AEIMQUYcgkosw048]6`, by its position in a group of four characters.
+  //   `O[g-v]` at the very start (an empty user name) also needs an upper-case
+  //   letter, digit, `+`, `/` or `=` later, so "Basic Operations" is kept.
+  // - It has 8 or more characters, with a digit, `+`, `/`, `=` or a lower-case
+  //   letter followed by an upper-case one, for a credential that is damaged.
+  // Prose such as "Basic authentication" is kept in any case. Not caught: a
+  // damaged credential under 8 characters or made only of letters in one case
+  // (or with one leading capital), a password of a few characters with an
+  // empty user name whose base64 is `O` and then lower-case letters, and one
+  // with other text between it and the scheme. An ordinary word that happens
+  // to fit is masked.
+  /\b([Bb][Aa][Ss][Ii][Cc])\s+(?:(?=(?:[\w+/-]{4})*(?:[\w+/-][DTjz][o-r]|[\w+/-]{2}[AEIMQUYcgkosw048]6))|(?=(?:[\w+/-]{4})+O[g-v])|(?=O[g-v][\w+/-]*[A-Z0-9+/=])|(?=[\w+/-]{8})(?=[\w+/-]*(?:[0-9+/=]|[a-z][A-Z])))[\w+/-]+={0,2}/g,
   // JSON Web Tokens: base64url header and payload, optional signature.
   /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g,
   // Stripe keys that name their mode, webhook secrets, and GitHub tokens.

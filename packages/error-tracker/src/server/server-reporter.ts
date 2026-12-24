@@ -13,7 +13,7 @@
 import { createHash } from "node:crypto";
 import type { DatabaseConfig, StackFrame } from "../types.js";
 import { parseFrames } from "./parse-stack.js";
-import { maskSecrets } from "./redact.js";
+import { MASK, maskSecrets } from "./redact.js";
 import { createStore, type OccurrenceValues } from "./store.js";
 
 export interface ServerErrorReporterConfig extends DatabaseConfig {
@@ -189,12 +189,17 @@ function describeError(error: unknown): {
   return { name: "Error", message: describeValue(error), stack: null };
 }
 
-/** The unbroken run of `    at ...` lines that ends a stack. */
-function trailingFrames(stack: string): string[] {
-  const lines = stack.trimEnd().split("\n");
-  let start = lines.length;
-  while (start > 0 && /^\s+at /.test(lines[start - 1] ?? "")) start -= 1;
-  return lines.slice(start);
+/**
+ * The first line of a database error, without the bound value Postgres quotes
+ * when it cannot read one: `invalid input syntax for type uuid: "<value>"` or
+ * `value "<value>" is out of range for type integer`. The value can contain
+ * quotes or a line break, so the cut runs to the last quote, or to the end.
+ * Quoted names, as in `relation "users" does not exist`, are kept.
+ */
+function causeLine(cause: unknown): string {
+  return firstLine(cause)
+    .replace(/\bvalue "(?:.*"|.*$)/, "value [value]")
+    .replace(/: ".*$/, ": [value]");
 }
 
 /**
@@ -219,28 +224,41 @@ function dropQueryParams(
   const cleaned =
     cause === error
       ? `Failed query: ${match[1]}`
-      : `Failed query: ${match[1]} [cause: ${firstLine(cause)}]`;
+      : `Failed query: ${match[1]} [cause: ${causeLine(cause)}]`;
 
   if (stack === null) return { name, message: cleaned, stack: null };
 
   // V8 starts a stack with `${name}: ${message}`, so the header can be swapped
-  // whole. If something rewrote the stack, keep only the frame lines at its
-  // end: a bound value can hold a line that looks like a frame, so there is no
-  // safe place to stop cutting from the front.
+  // whole. If something rewrote the stack, store the header alone: a bound
+  // value can end in lines that look like frames, so no line of such a stack
+  // is known to be a real frame.
   const header = `${name}: ${message}`;
   const cleanedStack = stack.startsWith(header)
     ? `${name}: ${cleaned}${stack.slice(header.length)}`
-    : [`${name}: ${cleaned}`, ...trailingFrames(stack)].join("\n");
+    : `${name}: ${cleaned}`;
   return { name, message: cleaned, stack: cleanedStack };
 }
 
+/** Every character a match of `REDACTION_PATTERNS` can have in its secret part. */
+const TOKEN_CHAR_RE = /[\w.~+/=-]/;
+
 /**
- * Masks secrets, then caps. Masking runs on at most twice the cap, so a huge
- * value costs bounded work, and runs before the final cut so a token is never
- * split into a piece the patterns no longer match.
+ * Masks secrets, then caps. Only the first `max * 2` characters are scanned,
+ * so a huge value costs bounded work. When that cuts a run of token
+ * characters, the whole run is replaced: a piece of a token may no longer
+ * match its pattern. This also replaces a long unbroken run that is not a
+ * token. The final cut comes after masking, so it never splits a token.
  */
 function clean(text: string, max: number): string {
-  return maskSecrets(text.slice(0, max * 2)).slice(0, max);
+  let end = max * 2;
+  if (text.length <= end) return maskSecrets(text).slice(0, max);
+
+  let unfinished = "";
+  if (TOKEN_CHAR_RE.test(text.charAt(end))) {
+    while (end > 0 && TOKEN_CHAR_RE.test(text.charAt(end - 1))) end -= 1;
+    unfinished = MASK;
+  }
+  return (maskSecrets(text.slice(0, end)) + unfinished).slice(0, max);
 }
 
 function cleanRoute(route: unknown): string | null {

@@ -46,6 +46,7 @@ The `client_error` table gains four columns and an index. After upgrading, run `
 
 - Production function names are minified, so an edit to the file containing the throwing function can rename it and start a new row for the same error. The same holds for an error class from a bundled library that takes its `name` from its class. Resolving server stacks against source maps is tracked in #13
 - A write that timed out can still land later, because a query handed to the driver cannot be cancelled portably
+- `timeoutMs` cannot interrupt a synchronous driver such as better-sqlite3; use an async driver on a server
 - A slow database can delay a route handler's error response by up to `timeoutMs`, since Next.js waits for `onRequestError` before sending it
 
 ## [0.1.0] - 2026-09-11
