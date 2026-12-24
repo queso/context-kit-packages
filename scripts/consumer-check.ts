@@ -173,7 +173,7 @@ import { auth } from "@/lib/auth"`,
       `import { checkRateLimit, getRateLimitRetryAfter } from "@/lib/rate-limiter"
 ${documented("auth", 'import { buildContentSecurityPolicy } from "@/lib/security-headers"')}`,
     ],
-    ['  matcher: ["/api/:path*"],', documented("auth", '  matcher: ["/((?!_next/static|_next/image|favicon.ico).*)"],')],
+    ['  matcher: ["/api/:path*"],', documented("auth", '  matcher: ["/((?!_next/static/|_next/image$|favicon\\\\.ico$).*)"],')],
     [
       "export async function middleware(request: NextRequest) {",
       `${documented(
@@ -360,6 +360,19 @@ async function checkHttp() {
   const html = await noncePage.text();
   check(nextNonce && html.includes(`<output>${nextNonce}</output>`), "requestHeaders reach the page", html.match(/<output>.*?<\/output>/g));
   check(nonce !== nextNonce, "each request gets a new nonce");
+  // These start like a path the matcher skips. The rest are skipped, so they must not answer with HTML.
+  for (const path of ["/favicon.icox", "/faviconxico", "/_next/staticx", "/_next/imagex"]) {
+    const page = await request(path);
+    check(page.status === 404 && nonceOf(page), `GET ${path} is a 404 with a policy`, {
+      status: page.status,
+      policy: page.headers.get("content-security-policy"),
+    });
+  }
+  for (const path of ["/favicon.ico", "/_next/static/no-such-file.js", "/_next/image"]) {
+    const asset = await request(path);
+    const type = asset.headers.get("content-type") ?? "";
+    check(!type.includes("html"), `GET ${path} is not HTML (${asset.status} ${type || "no content type"})`, type);
+  }
   check(
     api.headers.get("content-security-policy")?.includes("script-src 'self';"),
     "/api keeps context-kit's own policy",

@@ -165,11 +165,11 @@ context-kit's `middleware.ts` handles CORS, rate limits and logging for `/api`. 
    import { buildContentSecurityPolicy } from "@/lib/security-headers"
    ```
 
-2. Run it on every page. Each page needs its own nonce:
+2. Run it on everything except Next.js's static files, its image endpoint and the favicon. Each page needs its own nonce, and a page the middleware skips has no policy at all. Keep the `/`, `\\.` and `$` as they are: without them the matcher also skips the 404 page of a path such as `/favicon.icox`:
 
    ```ts
    export const config = {
-     matcher: ["/((?!_next/static|_next/image|favicon.ico).*)"],
+     matcher: ["/((?!_next/static/|_next/image$|favicon\\.ico$).*)"],
    }
    ```
 
