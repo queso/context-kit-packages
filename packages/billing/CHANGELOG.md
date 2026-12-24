@@ -10,7 +10,7 @@ First release.
 
 ### Added
 
-- Stripe client wrapper pinned to API version `2026-10-28.endive` (stripe-node 23.1.0), accepting secret or restricted keys
+- Stripe client wrapper pinned to API version `2026-12-16.endive` (stripe-node 23.4.0), accepting secret or restricted keys
 - Drizzle Postgres tables: `billing_customer`, `billing_subscription`, `billing_webhook_event`, `billing_usage_report`
 - `ensureCustomer`: one Stripe customer per subject, created with an idempotency key
 - Subscription sync from the API (`syncSubscription`, `syncCustomerSubscriptions`) and `reconcile` to rebuild state

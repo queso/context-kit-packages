@@ -203,7 +203,7 @@ describe("usage outbox", () => {
       const summary = await reportPendingUsage(ctx);
 
       expect(summary).toMatchObject({ failed: 1, sent: 1 });
-      expect(await rowFor("run_1")).toMatchObject({ status: "failed", lastError: "The timestamp is too far in the past." });
+      expect(await rowFor("run_1")).toMatchObject({ status: "failed", lastError: "[req_fake] The timestamp is too far in the past." });
       await reportPendingUsage(ctx);
       expect(meterCalls().filter((c) => c.params.identifier === "run_1")).toHaveLength(1);
     });

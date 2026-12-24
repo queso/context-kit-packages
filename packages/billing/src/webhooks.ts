@@ -77,7 +77,7 @@ async function handleEvent(ctx: BillingContext, event: Stripe.Event): Promise<Sy
   }
 
   if (INVOICE_EVENTS.has(event.type)) {
-    // In the pinned API version (2026-10-28.endive, stripe-node 23.1.0) Invoice
+    // In the pinned API version (2026-12-16.endive, stripe-node 23.4.0) Invoice
     // has no flat `subscription` field. The subscription is at
     // `parent.subscription_details.subscription` (stripe-node type
     // `Invoice.Parent.SubscriptionDetails`), so there is no fallback to add.

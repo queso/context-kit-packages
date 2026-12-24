@@ -8,7 +8,7 @@ describe("createStripeClient", () => {
     // stripe-node upgrade moves the pin, this fails until STRIPE_API_VERSION is
     // moved too, so the types and the requests never disagree.
     expect(STRIPE_API_VERSION).toBe(Stripe.API_VERSION);
-    expect(STRIPE_API_VERSION).toBe("2026-10-28.endive");
+    expect(STRIPE_API_VERSION).toBe("2026-12-16.endive");
   });
 
   test("sends the pinned version on every request", async () => {

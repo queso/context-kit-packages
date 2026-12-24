@@ -161,7 +161,19 @@ const ROW_ERROR_CODES = new Set([
   "meter_event_no_customer_defined",
 ]);
 
-type StripeErrorLike = { statusCode?: number; code?: string; type?: string; message?: string; rawType?: string };
+type StripeErrorLike = {
+  statusCode?: number;
+  code?: string;
+  type?: string;
+  message?: string;
+  rawType?: string;
+  raw?: { message?: string };
+};
+
+/** Stripe's own words. stripe-node 23.2 and later put "[req_...] " in front of `message`; `raw.message` is as Stripe sent it. */
+function stripeMessage(e: StripeErrorLike): string {
+  return e.raw?.message ?? e.message ?? "";
+}
 
 /**
  * Stripe already holds an event with this identifier, so the usage was
@@ -181,7 +193,7 @@ export function isDuplicateIdentifierError(err: unknown, identifier: string): bo
   const e = err as StripeErrorLike;
   if (e?.statusCode !== 400) return false;
   if (e.code === "duplicate_meter_event") return true;
-  const message = (e.message ?? "").trim().toLowerCase();
+  const message = stripeMessage(e).trim().toLowerCase();
   const prefix = "an event already exists with identifier ";
   if (!message.startsWith(prefix)) return false;
   // Stripe may or may not end the message with a period, and the identifier
@@ -205,7 +217,7 @@ function classify(err: unknown, identifier: string): Classified {
   if (isDuplicateIdentifierError(err, identifier)) return { kind: "duplicate" };
   if (status === 401) return { kind: "blocked", reason: "authentication" };
   if (status === 403) return { kind: "blocked", reason: "permission" };
-  const message = e.message ?? "";
+  const message = stripeMessage(e);
   if (e.code === "no_meter" || e.code === "archived_meter") return { kind: "blocked", reason: "meter" };
   // Allowlisted row errors come before the message check: their messages can
   // mention a meter without meaning the meter is missing.

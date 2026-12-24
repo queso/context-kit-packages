@@ -31,7 +31,7 @@ afterEach(() => close());
 
 let eventCounter = 0;
 function event(type: string, object: Record<string, unknown>, id = `evt_test_${++eventCounter}`) {
-  return { ...structuredClone(eventFixture), id, type, api_version: "2026-10-28.endive", data: { object } };
+  return { ...structuredClone(eventFixture), id, type, api_version: "2026-12-16.endive", data: { object } };
 }
 
 // Bun loads stripe-node's Web Crypto build, whose signer is async only.

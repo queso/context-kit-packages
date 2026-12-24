@@ -30,7 +30,7 @@
     "test:live": "BILLING_LIVE=1 bun test src/__live__"
   },
   "dependencies": {
-    "stripe": "23.1.0"
+    "stripe": "23.4.0"
   },
   "peerDependencies": {
     "drizzle-orm": "^0.45.2"

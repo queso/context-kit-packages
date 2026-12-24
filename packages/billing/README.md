@@ -12,7 +12,7 @@ The design, with the Stripe documentation it relies on, is in [issue #7](https:/
 - **State.** Webhooks never apply their payload. Each event names an object; the package fetches it from Stripe and replaces the stored row, so repeated and out-of-order deliveries converge on Stripe's current state. Fetch and store for one subscription run under a Postgres advisory lock keyed on its id, so two concurrent deliveries cannot leave the older state stored.
 - **Subject of a subscription.** The `billing_customer` mapping decides it; the subscription's `metadata.subject_id` is only a fallback for a customer not mapped yet. If the two disagree, the subscription is not stored and the event is flagged `subject_mismatch`. An event whose subject is not known yet is answered with 500 and left unprocessed, so Stripe retries it once the customer is mapped.
 
-Stripe API version: `2026-10-28.endive`, pinned to match stripe-node 23.1.0.
+Stripe API version: `2026-12-16.endive`, pinned to match stripe-node 23.4.0.
 
 ## Installation
 
@@ -108,7 +108,7 @@ Stripe's Dashboard edits only the account's default portal configuration, so cha
 
 **Price changes.** Create the new price with `transfer_lookup_key: true` and `metadata.plan_key` set to the plan. New checkouts use it at once; existing subscribers keep their price until you migrate them. The plan key in metadata keeps old prices recognisable.
 
-**Webhook endpoint.** Create a snapshot endpoint pointing at `/api/billing/webhook`, with its API version set to `2026-10-28.endive`, subscribed to:
+**Webhook endpoint.** Create a snapshot endpoint pointing at `/api/billing/webhook`, with its API version set to `2026-12-16.endive`, subscribed to:
 
 ```
 checkout.session.completed

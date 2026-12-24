@@ -6,7 +6,7 @@ import Stripe from "stripe";
  * responses exactly. Create webhook endpoints with this same version, or their
  * payloads follow the account default instead (see the README).
  */
-export const STRIPE_API_VERSION = "2026-10-28.endive" as const;
+export const STRIPE_API_VERSION = "2026-12-16.endive" as const;
 
 export interface StripeClientOptions {
   /** Custom HTTP client, for tests: `Stripe.createFetchHttpClient(fakeFetch)`. */
