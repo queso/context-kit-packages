@@ -257,7 +257,7 @@ Masking is a net, not a guarantee. A secret in any other shape, such as a passwo
 
 Both functions return a promise that always resolves. Reporting never throws into your code.
 
-Each report waits at most `timeoutMs` (default 2000) for the database. A write that fails or does not answer in time counts as a failed write, and that report is lost.
+With an async driver, each report waits at most `timeoutMs` (default 2000) for the database. A write that fails or does not answer in time counts as a failed write, and that report is lost.
 
 A breaker keeps a database outage from slowing every failing request:
 

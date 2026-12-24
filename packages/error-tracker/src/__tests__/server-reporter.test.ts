@@ -823,6 +823,24 @@ describe("maskSecrets", () => {
     }
   });
 
+  test("masks whatever follows Basic in an Authorization header, also in a printed headers object", () => {
+    for (const [before, after] of [
+      ["Authorization: Basic ", ""],
+      ["authorization:basic ", ""],
+      ["AUTHORIZATION: BASIC ", " rejected"],
+      ["{ authorization: 'Basic ", "' }"],
+      ["{ 'Proxy-Authorization': [ 'Basic ", "' ] }"],
+      ['{"authorization":"Basic ', '"}'],
+      ['{\\"Authorization\\":\\"Basic ', '\\"}'],
+    ]) {
+      // The prose checks cannot tell these from an ordinary word.
+      for (const credential of ["Omhh", "abcd"]) {
+        expect(maskSecrets(`${before}${credential}${after}`)).toBe(`${before}[redacted]${after}`);
+      }
+    }
+    expect(maskSecrets("authorization needs a basic plan")).toBe("authorization needs a basic plan");
+  });
+
   test("leaves prose after the word basic alone in any case", () => {
     for (const text of [
       "Basic authentication failed",
@@ -982,6 +1000,7 @@ describe("a token that runs past the scan boundary", () => {
   const TOKENS: Record<string, (length: number) => string> = {
     bearer: (n) => `Bearer ${body(n)}`,
     basic: (n) => `Basic ${body(n)}`,
+    "basic header": (n) => `Authorization: Basic ${body(n)}`,
     jwt: (n) => `eyJ${body(20)}.eyJ${body(n)}.${body(43)}`,
     "specific key": (n) => fakeKey("sk_live", body(n)),
     url: (n) => `postgres://app:!$%${body(n)}:@!%21,${body(20)}@db.internal/app`,

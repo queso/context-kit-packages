@@ -26,7 +26,10 @@ export const REDACTION_PATTERNS: readonly RegExp[] = [
   /(:\/\/)(?:[^\s"`<>{}[\]|\\^:/?#@]*:(?!\d{1,5}[/?#])(?:(?!:\/\/)[^\s"`<>{}[\]|\\^])+|[^\s"`<>{}[\]|\\^:/?#@]+)(?=@)/g,
   // `Authorization: Bearer <anything up to whitespace>`
   /\b(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi,
-  // `Authorization: Basic <base64 of user:password>`, the scheme in any case.
+  // Whatever follows `Basic` in an `Authorization` header is a credential, also
+  // when the header is quoted, as in a printed headers object or JSON.
+  /\b(Authorization[\s\\"']*[:=][\s\\"'[]*Basic\s+)[\w.~+/=-]+/gi,
+  // `Basic <base64 of user:password>` anywhere else, the scheme in any case.
   // A word is masked when either holds:
   // - It is base64 with a `:` in the decoded text, which every valid
   //   credential has, however short. The colon is `O[g-v]`, `?[DTjz][o-r]` or
