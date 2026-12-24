@@ -55,12 +55,13 @@ mock.module("@context-kit/auth/client", () => ({
 // ---------------------------------------------------------------------------
 
 const mockPush = mock((_url: string) => {});
+const mockRefresh = mock(() => {});
 const mockReplace = mock((_url: string) => {});
 const mockUseRouter = mock(() => ({
   push: mockPush,
   replace: mockReplace,
   back: mock(() => {}),
-  refresh: mock(() => {}),
+  refresh: mockRefresh,
 }));
 const mockUseSearchParams = mock(() => ({ get: mock(() => null) }));
 
@@ -348,6 +349,7 @@ describe("SignIn form submission", () => {
     mockSignInEmail.mockClear();
     mockSignInSocial.mockClear();
     mockPush.mockClear();
+    mockRefresh.mockClear();
     mockSignInEmail.mockResolvedValue({ data: { user: { id: "u1" } }, error: null });
   });
 
@@ -408,6 +410,8 @@ describe("SignIn form submission", () => {
     await waitFor(() => {
       expect(mockPush).toHaveBeenCalledWith("/orders?ids=1,2");
     });
+    // Drops the redirects to the sign-in page that the router cached while signed out.
+    expect(mockRefresh).toHaveBeenCalledTimes(1);
     expect(mockSignInEmail.mock.calls[0]?.[0] as unknown).toEqual({
       email: "user@example.com",
       password: "Password1!",

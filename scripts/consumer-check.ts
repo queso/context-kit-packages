@@ -411,11 +411,11 @@ async function checkBrowser() {
 }
 
 const admin = new SQL(serverUrl);
-await admin.unsafe(`create database ${database}`);
-const sql = new SQL(appDatabaseUrl.href);
+const sql = new SQL(appDatabaseUrl.href); // connects on its first query
 let server: Bun.Subprocess | undefined;
 let failure: unknown;
 try {
+  await admin.unsafe(`create database ${database}`);
   await packAndInstall();
   await wire();
   await migrateAndCreateUser(sql);
@@ -431,7 +431,8 @@ try {
   server?.kill();
   await server?.exited;
   await sql.close();
-  await admin.unsafe(`drop database if exists ${database} with (force)`);
+  // If the server cannot be reached, `failure` already says so.
+  await admin.unsafe(`drop database if exists ${database} with (force)`).catch((error) => (failure ??= error));
   await admin.close();
 }
 
