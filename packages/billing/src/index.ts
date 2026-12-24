@@ -26,6 +26,7 @@ export {
   type NoPlanEntitlement,
   type PlanEntitlement,
 } from "./entitlement.js";
+export type { PlanStretch } from "./allowance.js";
 export { getBillingStatus, type BillingStatus } from "./status.js";
 export { syncSubscription, syncCustomerSubscriptions, type SyncResult } from "./subscriptions.js";
 export { createWebhookHandler, processEvent, processEventNotification, type EventOutcome, type WebhookHandlerOptions } from "./webhooks.js";

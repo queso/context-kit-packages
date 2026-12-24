@@ -101,6 +101,7 @@ describe.skipIf(!hasPostgres)("against a real Postgres server", () => {
 
     await db.insert(schema.billingCustomer).values({ subjectId: "1", stripeCustomerId: "cus_1", livemode: false });
     await db.insert(schema.billingSubscription).values({
+      planHistory: [],
       stripeSubscriptionId: "sub_1",
       subjectId: "1",
       stripeCustomerId: "cus_1",
@@ -124,6 +125,35 @@ describe.skipIf(!hasPostgres)("against a real Postgres server", () => {
     expect(summaries.reduce((n, s) => n + s.sent, 0)).toBe(30);
     const statuses = await db.select({ status: schema.billingUsageReport.status }).from(schema.billingUsageReport);
     expect(statuses.every((s) => s.status === "sent")).toBe(true);
+  });
+
+  test("concurrent syncs of one plan change record it once", async () => {
+    const db = await setup();
+    const fake = new FakeStripe();
+    fake.now = Math.floor(Date.now() / 1000);
+    fake.addPrice({ id: "price_pro", lookupKey: "test_pro_monthly" });
+    fake.addPrice({ id: "price_team", lookupKey: "test_team_monthly", unitAmount: 7900 });
+    fake.putSubscription({
+      id: "sub_1",
+      customer: "cus_1",
+      status: "active",
+      priceIds: ["price_pro"],
+      startDate: fake.now - 3600,
+      periodStart: fake.now - 3600,
+      periodEnd: fake.now + 86_400,
+      metadata: { subject_id: "1" },
+    });
+    const ctx: BillingContext = { db, stripe: fake.client(), config: testConfig };
+    await syncSubscription(ctx, "sub_1");
+    await ctx.stripe.subscriptions.update("sub_1", { items: [{ id: "si_sub_1_0", price: "price_team" }] });
+
+    await Promise.all(Array.from({ length: 5 }, () => syncSubscription(ctx, "sub_1")));
+
+    const [row] = await db.select().from(schema.billingSubscription);
+    expect(row!.planHistory).toEqual([
+      { plan: "pro", from: new Date((fake.now - 3600) * 1000).toISOString() },
+      { plan: "team", from: new Date(fake.now * 1000).toISOString() },
+    ]);
   });
 
   test("the same event delivered twice at once leaves one event row and one subscription row", async () => {
@@ -225,9 +255,9 @@ describe.skipIf(!hasPostgres)("against a real Postgres server", () => {
     });
     const ctx: BillingContext = { db, stripe, config: testConfig };
 
-    const first = changePlan(ctx, { subjectId: "1", plan: "team" });
+    const first = changePlan(ctx, { subjectId: "1", plan: "team", unitsUsed: 0 });
     await updateStarted;
-    const second = changePlan(ctx, { subjectId: "1", plan: "team" });
+    const second = changePlan(ctx, { subjectId: "1", plan: "team", unitsUsed: 0 });
     second.catch(() => {}); // asserted below
     await waitForLockWaiter(db);
     release();

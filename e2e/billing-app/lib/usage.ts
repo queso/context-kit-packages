@@ -24,30 +24,18 @@ export async function creditsUsed(accountId: number, at: Date, exceptRunId = "",
   return Number(total?.credits ?? 0)
 }
 
-/**
- * True when a change to `plan` would shrink the allowance below what the account has used this month.
- * A downgrade gives money back for the days left, so it must not follow use of the larger allowance.
- */
-export async function isDowngradeAfterUse(accountId: number, plan: string) {
-  const billing = getBilling()
-  const allowance = billing.config.plans[plan]?.includedUnits
-  if (allowance === undefined) return false // changePlan refuses an unknown plan
-  const { includedUnits } = await billing.getEntitlement(String(accountId))
-  return allowance < includedUnits && (await creditsUsed(accountId, new Date())) > allowance
-}
-
 /** `admitted` is the entitlement from when the run was let in. Store it with the run. */
 export async function recordUsage(
   run: typeof usageRecords.$inferInsert,
-  admitted: Pick<Entitlement, "paid" | "includedUnits">
+  admitted: Pick<Entitlement, "paid" | "allowance">
 ) {
   const billing = getBilling()
   const subjectId = String(run.accountId)
   // Before the transaction, so it does not need a second connection while holding one.
   const current = await billing.getEntitlement(subjectId)
-  // The plan that let the run in applies when that plan has ended since, or when the run belongs to an earlier month.
+  // The current allowance applies. The one that let the run in applies when the plan has ended since, or when the run belongs to an earlier month.
   const thisMonth = month(run.receivedAt) === month(new Date())
-  const { paid, includedUnits } = current.paid && thisMonth ? current : admitted
+  const { paid, allowance } = current.paid && thisMonth ? current : admitted
 
   await db.transaction(async (tx) => {
     // One run at a time per account, so two concurrent runs cannot read the same total.
@@ -56,7 +44,7 @@ export async function recordUsage(
     if (inserted.length === 0) return // this run is already recorded
 
     const usedBefore = await creditsUsed(run.accountId, run.receivedAt, run.runId, tx)
-    const overage = paid ? computeOverage({ includedUnits, usedBefore, units: run.credits }) : 0
+    const overage = paid ? computeOverage({ allowance, usedBefore, units: run.credits }) : 0
     await billing.enqueueUsage({ sourceId: run.runId, subjectId, value: overage, occurredAt: run.receivedAt }, tx)
   })
 }

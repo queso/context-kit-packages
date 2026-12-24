@@ -1,4 +1,5 @@
 import { eq } from "drizzle-orm";
+import { proratedAllowance, type Holding } from "./allowance.js";
 import { hasPlan } from "./config.js";
 import { billingSubscription } from "./schema/postgres.js";
 import type { BillingConfig, BillingContext } from "./types.js";
@@ -35,12 +36,19 @@ interface EntitlementBase {
   reason: EntitlementReason;
   /** The subscription the answer is based on, if any. */
   subscription: EntitlementSubscription | null;
+  /**
+   * The units the subject may use in the current UTC calendar month. Compare the
+   * month's usage with this, not with `includedUnits`: it is less in a month in
+   * which the plan started, changed or ended (see `allowance` in the config).
+   */
+  allowance: number;
 }
 
 /** A plan applies: the one paid for, or the config's `fallbackPlan`. */
 export interface PlanEntitlement extends EntitlementBase {
   /** The plan whose limits apply right now. */
   plan: string;
+  /** What the plan includes in a full month, for display. */
   includedUnits: number;
   /** True when a paid plan applies (including inside the grace period). */
   paid: boolean;
@@ -86,6 +94,13 @@ function evaluate(config: BillingConfig, row: SubscriptionRow, now: Date): Candi
   return { row, reason, plan: paid ? row.planKey : null, graceEndsAt };
 }
 
+/** What a stored subscription adds to the month's allowance. */
+export function holdingOf(config: BillingConfig, row: SubscriptionRow, now: Date): Holding {
+  // The invoice of the current period is unpaid and grace is over, so that period does not count.
+  const unpaid = row.status === "unpaid" || evaluate(config, row, now).reason === "grace_expired";
+  return { history: row.planHistory, cancelAt: row.cancelAt, unpaidFrom: unpaid ? (row.currentPeriodStart ?? new Date(0)) : null };
+}
+
 /**
  * Decides which plan's limits apply to a subject, from its stored subscription
  * rows. Pure, so it can be tested and reused without a database.
@@ -119,8 +134,12 @@ export function resolveEntitlement(
         b.row.syncedAt.getTime() - a.row.syncedAt.getTime()
     )[0];
 
+  const plan = chosen?.plan ?? config.fallbackPlan;
+  const includedUnits = plan === null ? 0 : config.plans[plan]!.includedUnits;
   const base: EntitlementBase = {
     subjectId,
+    allowance:
+      config.allowance === "full" ? includedUnits : proratedAllowance(config, rows.map((r) => holdingOf(config, r, now)), now),
     reason: chosen?.reason ?? "no_subscription",
     subscription: chosen
       ? {
@@ -135,9 +154,8 @@ export function resolveEntitlement(
         }
       : null,
   };
-  const plan = chosen?.plan ?? config.fallbackPlan;
   if (plan === null) return { ...base, plan: null, includedUnits: 0, paid: false };
-  return { ...base, plan, includedUnits: config.plans[plan]!.includedUnits, paid: chosen?.plan != null };
+  return { ...base, plan, includedUnits, paid: chosen?.plan != null };
 }
 
 /**

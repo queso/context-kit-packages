@@ -17,7 +17,8 @@
  * because billing periods are compared across time zones.
  */
 
-import { pgTable, text, timestamp, boolean, bigint, integer, index } from "drizzle-orm/pg-core";
+import { pgTable, text, timestamp, boolean, bigint, integer, index, jsonb } from "drizzle-orm/pg-core";
+import type { PlanStretch } from "../allowance.js";
 
 const tz = { withTimezone: true } as const;
 
@@ -31,7 +32,8 @@ export const billingCustomer = pgTable("billing_customer", {
 
 /**
  * The last state of each Stripe subscription, as fetched from the API. Rows are
- * replaced wholesale on every sync, never patched from webhook payloads.
+ * replaced wholesale on every sync, never patched from webhook payloads. Only
+ * `plan_history` builds on what was stored before.
  */
 export const billingSubscription = pgTable(
   "billing_subscription",
@@ -42,6 +44,12 @@ export const billingSubscription = pgTable(
     status: text("status").notNull(),
     /** Plan key from the app's config, or null when the base price is not a known plan. */
     planKey: text("plan_key"),
+    /**
+     * The plans it was on and since when, oldest first, back to the start of the
+     * previous calendar month. The month's allowance is computed from it. Empty
+     * until the first payment succeeds.
+     */
+    planHistory: jsonb("plan_history").$type<PlanStretch[]>().notNull(),
     basePriceId: text("base_price_id"),
     overagePriceId: text("overage_price_id"),
     /** The base price's recurring interval. The usage reporter supports only month x 1. */

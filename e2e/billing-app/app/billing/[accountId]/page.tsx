@@ -11,7 +11,7 @@ const notices = new Map([
   ["current_plan", "You are already on that plan."],
   ["already_subscribed", "You already have a subscription. Change its plan instead."],
   ["unpaid_invoice", "Pay your open invoice before you subscribe again."],
-  ["downgrade_after_use", "You have used more this month than that plan includes. You can change to it next month."],
+  ["allowance_used", "You have used more this month than you would have on that plan. You can change to it next month."],
   ["no_active_subscription", "The plan can only be changed while the subscription is active."],
   ["unsupported_subscription", "This subscription cannot be changed here. Please contact us."],
   ["unknown_plan", "That plan does not exist."],
@@ -36,6 +36,9 @@ export default async function BillingPage(props: {
       <p>
         Plan: {status.plan ?? "none"}, {status.includedUnits} credits a month
       </p>
+      {status.allowance !== status.includedUnits && (
+        <p>This month: {status.allowance} credits, because the plan does not cover the whole month.</p>
+      )}
       {status.inGracePeriod && <p>Payment failed. The plan stops on {day(status.graceEndsAt)}.</p>}
       {status.cancelAt && <p>Ends on {day(status.cancelAt)}.</p>}
 

@@ -29,13 +29,14 @@ function assertNonNegativeInteger(name: string, n: number): void {
  *
  * `usedBefore` is the subject's total for the period from records before this
  * one, in ledger order. Summed over a period's records in order, the results
- * equal `max(0, total - includedUnits)`, so each unit is billed once.
+ * equal `max(0, total - allowance)`, so each unit is billed once. `allowance` is the
+ * entitlement's, for the current month.
  */
-export function computeOverage(input: { includedUnits: number; usedBefore: number; units: number }): number {
-  assertNonNegativeInteger("includedUnits", input.includedUnits);
+export function computeOverage(input: { allowance: number; usedBefore: number; units: number }): number {
+  assertNonNegativeInteger("allowance", input.allowance);
   assertNonNegativeInteger("usedBefore", input.usedBefore);
   assertNonNegativeInteger("units", input.units);
-  const over = (n: number) => Math.max(0, n - input.includedUnits);
+  const over = (n: number) => Math.max(0, n - input.allowance);
   return over(input.usedBefore + input.units) - over(input.usedBefore);
 }
 

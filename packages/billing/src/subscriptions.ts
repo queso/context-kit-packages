@@ -2,6 +2,7 @@ import { eq } from "drizzle-orm";
 import type Stripe from "stripe";
 import { hasPlan, planForLookupKey } from "./config.js";
 import { billingLock } from "./locks.js";
+import { updatePlanHistory } from "./plan-history.js";
 import { billingCustomer, billingSubscription } from "./schema/postgres.js";
 import type { BillingConfig, BillingContext } from "./types.js";
 
@@ -88,7 +89,7 @@ async function resolveSubject(
  * was marked uncollectible) and no invoice has been paid since it; the current
  * time is the fallback, so a past_due row is never without one.
  */
-async function firstUnpaidAt(ctx: BillingContext, sub: Stripe.Subscription, now: Date): Promise<Date> {
+async function firstUnpaidAt(ctx: BillingContext, sub: Stripe.Subscription, storedSince: Date | null, now: Date): Promise<Date> {
   // Stripe lists invoices newest first.
   const paid = (await ctx.stripe.invoices.list({ subscription: sub.id, status: "paid", limit: 1 })).data[0];
   const paidInvoiceFrom = fromUnix(paid?.status_transitions?.finalized_at);
@@ -97,15 +98,11 @@ async function firstUnpaidAt(ctx: BillingContext, sub: Stripe.Subscription, now:
     const finalized = fromUnix(invoice.status_transitions?.finalized_at);
     if (finalized && !(paidInvoiceFrom && finalized < paidInvoiceFrom)) candidates.push(finalized);
   }
-  const [stored] = await ctx.db
-    .select({ since: billingSubscription.pastDueSince })
-    .from(billingSubscription)
-    .where(eq(billingSubscription.stripeSubscriptionId, sub.id));
-  if (stored?.since) {
+  if (storedSince) {
     // A payment after the stored date means that unpaid stretch ended, even if
     // the sync that saw the subscription active again was missed.
     const paidAt = fromUnix(paid?.status_transitions?.paid_at);
-    if (!paidAt || paidAt <= stored.since) candidates.push(stored.since);
+    if (!paidAt || paidAt <= storedSince) candidates.push(storedSince);
   }
   if (candidates.length === 0) return now;
   return new Date(Math.min(...candidates.map((d) => d.getTime())));
@@ -113,8 +110,8 @@ async function firstUnpaidAt(ctx: BillingContext, sub: Stripe.Subscription, now:
 
 /**
  * Writes a subscription object, fetched from the API, into
- * `billing_subscription`. The whole row is replaced, so the result depends only
- * on the object passed in, never on what was stored before.
+ * `billing_subscription`. The whole row is replaced. Two columns also depend on
+ * what was stored: `past_due_since` and `plan_history`.
  *
  * Not exported: it must run under syncSubscription's advisory lock, otherwise
  * an older fetch can overwrite a newer one.
@@ -139,14 +136,23 @@ async function storeSubscription(
   const { licensed, overage: overageItem } = splitItems(ctx.config, sub);
   const baseItem = licensed.find((i) => planKeyForPrice(ctx.config, i.price) !== null) ?? licensed[0];
 
+  const planKey = baseItem ? planKeyForPrice(ctx.config, baseItem.price) : null;
+
   const now = ctx.now?.() ?? new Date();
+  const [stored] = await ctx.db
+    .select({ pastDueSince: billingSubscription.pastDueSince, planHistory: billingSubscription.planHistory })
+    .from(billingSubscription)
+    .where(eq(billingSubscription.stripeSubscriptionId, sub.id));
   // Only past_due has a grace period; unpaid gives no paid plan by design (#7).
-  const pastDueSince = sub.status === "past_due" ? await firstUnpaidAt(ctx, sub, now) : null;
+  const pastDueSince = sub.status === "past_due" ? await firstUnpaidAt(ctx, sub, stored?.pastDueSince ?? null, now) : null;
+
+  const planHistory = await updatePlanHistory(ctx, sub, stored?.planHistory ?? [], planKey, (price) => planKeyForPrice(ctx.config, price), now);
 
   const facts = {
     stripeCustomerId: customerId ?? "",
     status: sub.status,
-    planKey: baseItem ? planKeyForPrice(ctx.config, baseItem.price) : null,
+    planKey,
+    planHistory,
     basePriceId: baseItem?.price.id ?? null,
     overagePriceId: overageItem?.price.id ?? null,
     billingInterval: baseItem?.price.recurring?.interval ?? overageItem?.price.recurring?.interval ?? null,

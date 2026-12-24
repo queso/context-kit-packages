@@ -6,8 +6,10 @@ export interface BillingStatus {
   subjectId: string;
   /** The plan whose limits apply now: the paid one or the config's `fallbackPlan`. Null when there is none. */
   plan: string | null;
-  /** 0 when `plan` is null. */
+  /** What the plan includes in a full month. 0 when `plan` is null. */
   includedUnits: number;
+  /** The units for this calendar month. Less than `includedUnits` when the plan started, changed or ended in it. */
+  allowance: number;
   /** True when a paid plan applies, also inside the grace period. */
   paid: boolean;
   /** Why this plan, or none, applies. */
@@ -30,11 +32,12 @@ export interface BillingStatus {
  * tables, never Stripe.
  */
 export async function getBillingStatus(ctx: BillingContext, subjectId: string): Promise<BillingStatus> {
-  const { plan, includedUnits, paid, reason, subscription } = await getEntitlement(ctx, subjectId);
+  const { plan, includedUnits, allowance, paid, reason, subscription } = await getEntitlement(ctx, subjectId);
   return {
     subjectId,
     plan,
     includedUnits,
+    allowance,
     paid,
     reason,
     status: subscription?.status ?? null,

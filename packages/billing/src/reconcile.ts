@@ -120,6 +120,7 @@ export async function reconcile(
         const mappedId = mapped.get(subjectId);
         if (!mappedId) {
           const customer = await chooseCustomer(candidates, isLive);
+          current = customer.id;
           const inserted = await ctx.db
             .insert(billingCustomer)
             .values({ subjectId, stripeCustomerId: customer.id, livemode: customer.livemode })

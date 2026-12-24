@@ -22,6 +22,7 @@ beforeEach(async () => {
   handler = createWebhookHandler(ctx, { secret: SECRET, meterErrorSecret: METER_SECRET });
   await db.insert(billingCustomer).values({ subjectId: "1", stripeCustomerId: "cus_1", livemode: false });
   await db.insert(billingSubscription).values({
+    planHistory: [],
     stripeSubscriptionId: "sub_1",
     subjectId: "1",
     stripeCustomerId: "cus_1",

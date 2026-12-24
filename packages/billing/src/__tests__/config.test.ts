@@ -63,6 +63,11 @@ describe("validateConfig", () => {
     ).toThrow(/lookup key/i);
   });
 
+  test("rejects an unknown allowance mode", () => {
+    expect(() => validateConfig({ ...testConfig, allowance: "half" as never })).toThrow(/allowance/);
+    expect(validateConfig({ ...testConfig, allowance: "full" }).allowance).toBe("full");
+  });
+
   test.each([-1, 2.5, Number.NaN])("rejects includedUnits %p", (bad) => {
     expect(() =>
       validateConfig({ ...testConfig, plans: { ...testConfig.plans, free: { includedUnits: bad } } })

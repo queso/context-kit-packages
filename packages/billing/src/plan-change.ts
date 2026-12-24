@@ -1,7 +1,9 @@
 import { eq } from "drizzle-orm";
 import type Stripe from "stripe";
 import { resolvePricesByLookupKey } from "./checkout.js";
+import { proratedAllowance, type Holding } from "./allowance.js";
 import { lookupKeyForPlan, UnknownPlanError } from "./config.js";
+import { holdingOf } from "./entitlement.js";
 import { assertSubjectId, getCustomerId } from "./customers.js";
 import { billingLock } from "./locks.js";
 import { billingSubscription } from "./schema/postgres.js";
@@ -15,6 +17,8 @@ export type PlanChangeRefusal =
   | "current_plan"
   /** No subscription that is active or trialing. `status` says what there is instead. */
   | "no_active_subscription"
+  /** The subject has used more this month than its allowance after the change to a smaller plan. */
+  | "allowance_used"
   /** Several active subscriptions, several licensed items, a subscription schedule, or a price with another interval. */
   | "unsupported_subscription";
 
@@ -35,6 +39,13 @@ export interface PlanChangeInput {
   subjectId: string;
   /** The plan to change to: a key of the config's plans that has a price. */
   plan: string;
+  /**
+   * Units the subject has used in the current UTC calendar month, from the app's
+   * ledger. A downgrade gives money back for the rest of the month, so it is
+   * refused as `allowance_used` when more was used than the subject would then
+   * have paid for. An upgrade is never refused for this.
+   */
+  unitsUsed: number;
 }
 
 export interface PlanChangePreview {
@@ -43,6 +54,8 @@ export interface PlanChangePreview {
   fromPlan: string | null;
   toPlan: string;
   currency: string;
+  /** The allowance for the current month if the change were made now. */
+  allowance: number;
   /**
    * What this change adds to the next invoice, before tax and discounts, in the
    * currency's smallest unit: the new plan's price for the rest of the period
@@ -109,9 +122,31 @@ interface PlannedChange {
   item: Stripe.SubscriptionItem;
   priceId: string;
   fromPlan: string | null;
+  /** This month's allowance after the change. */
+  allowance: number;
 }
 
 const CHANGEABLE = new Set<string>(["active", "trialing"]);
+
+/** This month's allowance before a change of `sub` to `plan`, and after it if it is made now. */
+async function allowances(ctx: BillingContext, db: BillingDb, input: PlanChangeInput, sub: Stripe.Subscription, fromPlan: string | null) {
+  const now = ctx.now?.() ?? new Date();
+  const units = (plan: string | null) => (plan === null ? 0 : ctx.config.plans[plan]!.includedUnits);
+  if (ctx.config.allowance === "full") return { before: units(fromPlan), after: units(input.plan) };
+
+  const rows = await db.select().from(billingSubscription).where(eq(billingSubscription.subjectId, input.subjectId));
+  const others = rows.filter((r) => r.stripeSubscriptionId !== sub.id).map((r) => holdingOf(ctx.config, r, now));
+  const row = rows.find((r) => r.stripeSubscriptionId === sub.id);
+  // Without a row, its first webhook has not arrived yet.
+  const current: Holding = row
+    ? holdingOf(ctx.config, row, now)
+    : { history: [{ plan: fromPlan, from: new Date(sub.start_date * 1000).toISOString() }], cancelAt: null, unpaidFrom: null };
+  const changed: Holding = { ...current, history: [...current.history, { plan: input.plan, from: now.toISOString() }] };
+  return {
+    before: proratedAllowance(ctx.config, [...others, current], now),
+    after: proratedAllowance(ctx.config, [...others, changed], now),
+  };
+}
 
 /** Finds what a change would touch, from Stripe rather than the local rows, which can lag behind it. */
 async function planChange(ctx: BillingContext, db: BillingDb, input: PlanChangeInput, lookupKey: string): Promise<PlannedChange> {
@@ -151,11 +186,19 @@ async function planChange(ctx: BillingContext, db: BillingDb, input: PlanChangeI
   if (from?.interval !== to?.interval || from?.interval_count !== to?.interval_count) {
     throw unsupported(`price ${price.id} renews on another interval, which would move the billing anchor`);
   }
-  return { sub, customerId, item, priceId: price.id, fromPlan };
+  const { before, after } = await allowances(ctx, db, input, sub, fromPlan);
+  if (after < before && input.unitsUsed > after) {
+    throw new PlanChangeError(
+      "allowance_used",
+      `subject ${input.subjectId} has used ${input.unitsUsed} units this month, more than the ${after} it would have after changing to "${input.plan}"`
+    );
+  }
+  return { sub, customerId, item, priceId: price.id, fromPlan, allowance: after };
 }
 
 function targetLookupKey(ctx: BillingContext, input: PlanChangeInput): string {
   assertSubjectId(input.subjectId);
+  if (!Number.isInteger(input.unitsUsed) || input.unitsUsed < 0) throw new Error("unitsUsed must be a non-negative integer");
   try {
     return lookupKeyForPlan(ctx.config, input.plan);
   } catch (err) {
@@ -173,7 +216,7 @@ function targetLookupKey(ctx: BillingContext, input: PlanChangeInput): string {
  */
 export async function previewPlanChange(ctx: BillingContext, input: PlanChangeInput): Promise<PlanChangePreview> {
   const lookupKey = targetLookupKey(ctx, input);
-  const { sub, customerId, item, priceId, fromPlan } = await planChange(ctx, ctx.db, input, lookupKey);
+  const { sub, customerId, item, priceId, fromPlan, allowance } = await planChange(ctx, ctx.db, input, lookupKey);
   const invoice = await ctx.stripe.invoices.createPreview(
     buildPlanPreviewParams({ customer: customerId, subscription: sub.id, itemId: item.id, priceId, quantity: item.quantity })
   );
@@ -192,6 +235,7 @@ export async function previewPlanChange(ctx: BillingContext, input: PlanChangeIn
     subscriptionId: sub.id,
     fromPlan,
     toPlan: input.plan,
+    allowance,
     currency: invoice.currency,
     prorationAmount,
     nextInvoiceTotal: invoice.total,

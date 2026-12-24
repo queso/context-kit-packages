@@ -153,4 +153,14 @@ describe.skipIf(!enabled)("request shapes accepted by stripe-mock (Stripe's Open
       client().checkout.sessions.create({ mode: "subscription", not_a_real_param: 1 } as never)
     ).rejects.toThrow(/additional properties/);
   });
+
+  test("the invoice item list a plan change's time is read from, with its price expanded", async () => {
+    const items = await client().invoiceItems.list({
+      customer: "cus_123",
+      created: { gte: 1_767_225_600 },
+      limit: 100,
+      expand: ["data.pricing.price_details.price"],
+    });
+    expect(items.data[0]?.object).toBe("invoiceitem");
+  });
 });

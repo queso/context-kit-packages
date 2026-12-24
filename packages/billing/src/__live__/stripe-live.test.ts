@@ -231,12 +231,12 @@ describe.skipIf(!enabled)("live Stripe sandbox", () => {
     await syncSubscription(ctx, sub.id);
     const overageItem = sub.items.data.find((i) => i.price.id === p.overage)!;
 
-    const preview = await previewPlanChange(ctx, { subjectId, plan: "team" });
+    const preview = await previewPlanChange(ctx, { subjectId, plan: "team", unitsUsed: 0 });
     // A subscription a few seconds old: nearly the whole difference of the two prices.
     expect(preview.prorationAmount).toBeGreaterThan(4_900);
     expect(preview.prorationAmount).toBeLessThanOrEqual(5_000);
 
-    expect(await changePlan(ctx, { subjectId, plan: "team" })).toMatchObject({ fromPlan: "pro", toPlan: "team", synced: true });
+    expect(await changePlan(ctx, { subjectId, plan: "team", unitsUsed: 0 })).toMatchObject({ fromPlan: "pro", toPlan: "team", synced: true });
     expect(await getEntitlement(ctx, subjectId)).toMatchObject({ plan: "team", includedUnits: 750 });
     const after = await stripe().subscriptions.retrieve(sub.id);
     expect(after.billing_cycle_anchor).toBe(sub.billing_cycle_anchor);
@@ -246,6 +246,13 @@ describe.skipIf(!enabled)("live Stripe sandbox", () => {
     const pending = await stripe().invoiceItems.list({ customer: customerId, pending: true, limit: 100 });
     const billed = pending.data.reduce((sum, i) => sum + i.amount, 0);
     expect(Math.abs(billed - preview.prorationAmount)).toBeLessThanOrEqual(5);
+
+    // The month's allowance counts each plan from the second Stripe bills it from.
+    const [row] = await ctx.db.select().from(billingSubscription).where(eq(billingSubscription.stripeSubscriptionId, sub.id));
+    expect(row!.planHistory).toEqual([
+      { plan: "pro", from: new Date(sub.start_date * 1000).toISOString() },
+      { plan: "team", from: new Date(pending.data[0]!.period.start * 1000).toISOString() },
+    ]);
   }, LONG);
 
   test("a reported overage event shows up once on the upcoming invoice, even when Stripe already held its identifier", async () => {

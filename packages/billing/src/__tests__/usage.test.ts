@@ -19,7 +19,7 @@ describe("computeOverage", () => {
     [0, 0, 5, 5],
     [250, 100, 0, 0],
   ])("included %i, used %i before, run of %i units: %i over", (included, before, units, expected) => {
-    expect(computeOverage({ includedUnits: included, usedBefore: before, units })).toBe(expected);
+    expect(computeOverage({ allowance: included, usedBefore: before, units })).toBe(expected);
   });
 
   test("the overage of consecutive runs adds up to the period's overage", () => {
@@ -27,18 +27,18 @@ describe("computeOverage", () => {
     let before = 0;
     let total = 0;
     for (const units of runs) {
-      total += computeOverage({ includedUnits: 250, usedBefore: before, units });
+      total += computeOverage({ allowance: 250, usedBefore: before, units });
       before += units;
     }
     expect(total).toBe(before - 250);
   });
 
   test.each([
-    { includedUnits: -1, usedBefore: 0, units: 1 },
-    { includedUnits: 1.5, usedBefore: 0, units: 1 },
-    { includedUnits: 1, usedBefore: -2, units: 1 },
-    { includedUnits: 1, usedBefore: 0, units: 0.5 },
-    { includedUnits: 1, usedBefore: 0, units: -1 },
+    { allowance: -1, usedBefore: 0, units: 1 },
+    { allowance: 1.5, usedBefore: 0, units: 1 },
+    { allowance: 1, usedBefore: -2, units: 1 },
+    { allowance: 1, usedBefore: 0, units: 0.5 },
+    { allowance: 1, usedBefore: 0, units: -1 },
   ])("rejects non-integer or negative input %p", (input) => {
     expect(() => computeOverage(input)).toThrow();
   });
@@ -61,6 +61,7 @@ describe("usage outbox", () => {
     ctx = { db: t.db, stripe: fake.client(), config: testConfig, now: () => clock };
     await ctx.db.insert(billingCustomer).values({ subjectId: "100", stripeCustomerId: "cus_100", livemode: false });
     await ctx.db.insert(billingSubscription).values({
+      planHistory: [],
       stripeSubscriptionId: "sub_100",
       subjectId: "100",
       stripeCustomerId: "cus_100",
@@ -350,6 +351,7 @@ describe("usage outbox", () => {
       expect(meterCalls()).toHaveLength(0);
 
       await ctx.db.insert(billingSubscription).values({
+        planHistory: [],
         stripeSubscriptionId: "sub_100",
         subjectId: "100",
         stripeCustomerId: "cus_100",
@@ -564,6 +566,7 @@ describe("usage outbox", () => {
       test("a subscription that does not renew monthly blocks its rows loudly and leaves the rest going", async () => {
         await ctx.db.insert(billingCustomer).values({ subjectId: "200", stripeCustomerId: "cus_200", livemode: false });
         await ctx.db.insert(billingSubscription).values({
+          planHistory: [],
           stripeSubscriptionId: "sub_200",
           subjectId: "200",
           stripeCustomerId: "cus_200",
@@ -593,6 +596,7 @@ describe("usage outbox", () => {
       test("rows blocked by an unsupported period count an attempt, so they do not starve newer rows", async () => {
         await ctx.db.insert(billingCustomer).values({ subjectId: "200", stripeCustomerId: "cus_200", livemode: false });
         await ctx.db.insert(billingSubscription).values({
+          planHistory: [],
           stripeSubscriptionId: "sub_200",
           subjectId: "200",
           stripeCustomerId: "cus_200",

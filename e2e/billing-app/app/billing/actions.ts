@@ -4,7 +4,7 @@ import { AlreadySubscribedError, PlanChangeError, UnpaidInvoiceError } from "@co
 import { redirect } from "next/navigation"
 import { requireAccountAdmin } from "@/lib/auth" // your own check
 import { getBilling } from "@/lib/billing"
-import { isDowngradeAfterUse } from "@/lib/usage"
+import { creditsUsed } from "@/lib/usage"
 
 const billingUrl = (accountId: number) => `${process.env.SITE_URL}/billing/${accountId}`
 
@@ -41,13 +41,10 @@ export async function openPortal(formData: FormData) {
 export async function changePlan(formData: FormData) {
   const account = await requireAccountAdmin(formData.get("accountId"))
   const plan = String(formData.get("plan"))
-  if (await isDowngradeAfterUse(account.id, plan)) {
-    redirect(`${billingUrl(account.id)}?notice=downgrade_after_use`)
-  }
-
+  const unitsUsed = await creditsUsed(account.id, new Date())
   let notice = "plan_changed"
   try {
-    await getBilling().changePlan({ subjectId: String(account.id), plan })
+    await getBilling().changePlan({ subjectId: String(account.id), plan, unitsUsed })
   } catch (error) {
     if (!(error instanceof PlanChangeError)) throw error
     notice = error.reason

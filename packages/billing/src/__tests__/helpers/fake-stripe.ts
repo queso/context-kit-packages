@@ -5,6 +5,7 @@ import subscriptionFixture from "../fixtures/stripe/subscription.json";
 import priceFixture from "../fixtures/stripe/price.json";
 import productFixture from "../fixtures/stripe/product.json";
 import invoiceFixture from "../fixtures/stripe/invoice.json";
+import invoiceItemFixture from "../fixtures/stripe/invoiceitem.json";
 import checkoutSessionFixture from "../fixtures/stripe/checkout.session.json";
 import portalConfigurationFixture from "../fixtures/stripe/billing_portal.configuration.json";
 import portalSessionFixture from "../fixtures/stripe/billing_portal.session.json";
@@ -75,6 +76,8 @@ export interface SubscriptionSpec {
   openInvoicesFinalizedAt?: number[];
   /** paid_at of invoices the subscription has paid. */
   paidInvoicesPaidAt?: number[];
+  /** When the subscription started. Default: the period start. */
+  startDate?: number;
   /** When the subscription ended. */
   endedAt?: number | null;
   /** Status of the latest invoice. Default "open". */
@@ -98,6 +101,8 @@ export class FakeStripe {
   readonly portalConfigurations = new Map<string, Json>();
   /** Proration invoice items waiting for the next invoice, by subscription id. */
   readonly pendingProrations = new Map<string, Json[]>();
+  /** Invoice items, newest first as Stripe lists them. An items update adds its prorations. */
+  readonly invoiceItems: Json[] = [];
   /** Full v2 events, served at GET /v2/core/events/{id}. */
   readonly v2Events = new Map<string, Json>();
   /** Runs after a request is handled and before its response is returned. */
@@ -279,6 +284,7 @@ export class FakeStripe {
       metadata: spec.metadata ?? {},
       cancel_at: spec.cancelAt ?? null,
       trial_end: spec.trialEnd ?? null,
+      start_date: spec.startDate ?? periodStart,
       ended_at: spec.endedAt ?? null,
       livemode: spec.livemode ?? false,
       billing_mode: { type: "flexible", flexible: { proration_discounts: "included" } },
@@ -344,7 +350,15 @@ export class FakeStripe {
           [-Math.round(Number(old.unit_amount) * oldQuantity * left), "Unused time"],
           [Math.round(Number(price.unit_amount) * quantity * left), "Remaining time"],
         ] as const) {
-          prorations.push({ object: "line_item", id: nextId("il"), amount, currency: "usd", description: text, period: { start: this.now, end } });
+          prorations.push({
+            object: "line_item",
+            id: nextId("il"),
+            amount,
+            currency: "usd",
+            description: text,
+            period: { start: this.now, end },
+            pricing: { type: "price_details", price_details: { price: amount < 0 ? old.id : price.id, product: "prod_fake" } },
+          });
         }
       }
       item.price = clone(price);
@@ -442,10 +456,9 @@ export class FakeStripe {
       return cs ? [200, cs] : notFound("checkout.session", m[1]!);
     }
     if (method === "GET" && path === "/v1/customers/search") {
-      const match = String(params.query ?? "").match(/metadata\['([^']+)'\]:'([^']*)'/);
-      const data = match
-        ? [...this.customers.values()].filter((c) => (c.metadata as Json)[match[1]!] === match[2])
-        : [];
+      const match = String(params.query ?? "").match(/^metadata\['([^']+)'\]:'((?:[^'\\]|\\.)*)'$/);
+      if (!match) return [400, { error: { type: "invalid_request_error", message: `fake stripe: unsupported search query ${params.query}` } }];
+      const data = [...this.customers.values()].filter((c) => (c.metadata as Json)[match[1]!] === match[2]!.replace(/\\(.)/g, "$1"));
       // Search pages with opaque `page` tokens (here, the numeric offset).
       const limit = pageLimit(params);
       const start = params.page ? Number(params.page) : 0;
@@ -477,6 +490,17 @@ export class FakeStripe {
       const applied = this.applyItems(s, (params.items as Json[] | undefined) ?? [], params.proration_behavior !== "none");
       if (Array.isArray(applied)) return applied;
       (s.items as Json).data = applied.items;
+      for (const { amount, period, pricing } of applied.prorations) {
+        this.invoiceItems.unshift({
+          ...(clone(invoiceItemFixture) as Json),
+          id: nextId("ii"),
+          customer: s.customer,
+          date: this.now,
+          proration: true,
+          parent: { type: "subscription_details", subscription_details: { subscription: s.id } },
+          ...{ amount, period, pricing },
+        });
+      }
       this.pendingProrations.set(m[1]!, [...(this.pendingProrations.get(m[1]!) ?? []), ...applied.prorations]);
       return [200, clone(s)];
     }
@@ -539,6 +563,19 @@ export class FakeStripe {
             out.latest_invoice = (out.latest_invoice as Json).id;
           }
           return out;
+        });
+      return [200, paginate(data, params, path)];
+    }
+    if (method === "GET" && path === "/v1/invoiceitems") {
+      const since = Number((params.created as Json | undefined)?.gte ?? 0);
+      const expand = ((params.expand as string[] | undefined) ?? []).includes("data.pricing.price_details.price");
+      const data = this.invoiceItems
+        .filter((i) => (!params.customer || i.customer === params.customer) && Number(i.date) >= since)
+        .map((i) => {
+          const item = clone(i) as Json & { pricing: { price_details: Json } };
+          const details = item.pricing.price_details;
+          if (expand) details.price = clone(this.prices.get(String(details.price))!);
+          return item;
         });
       return [200, paginate(data, params, path)];
     }

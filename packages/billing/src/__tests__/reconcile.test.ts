@@ -31,6 +31,7 @@ describe("reconcile", () => {
     fake.putSubscription({ id: "sub_2", customer: "cus_2", status: "canceled", priceIds: ["price_team"] });
     // A stale local row that Stripe now disagrees with.
     await ctx.db.insert(billingSubscription).values({
+      planHistory: [],
       stripeSubscriptionId: "sub_1",
       subjectId: "1",
       stripeCustomerId: "cus_1",
@@ -52,6 +53,7 @@ describe("reconcile", () => {
     await ctx.db.insert(billingCustomer).values({ subjectId: "1", stripeCustomerId: "cus_1", livemode: false });
     fake.putSubscription({ id: "sub_real", customer: "cus_1", status: "active", priceIds: ["price_pro"] });
     await ctx.db.insert(billingSubscription).values({
+      planHistory: [],
       stripeSubscriptionId: "sub_ghost",
       subjectId: "1",
       stripeCustomerId: "cus_1",
@@ -71,6 +73,7 @@ describe("reconcile", () => {
   test("keeps a local row when the lookup fails for a reason other than the subscription being gone", async () => {
     await ctx.db.insert(billingCustomer).values({ subjectId: "1", stripeCustomerId: "cus_1", livemode: false });
     await ctx.db.insert(billingSubscription).values({
+      planHistory: [],
       stripeSubscriptionId: "sub_ghost",
       subjectId: "1",
       stripeCustomerId: "cus_1",
@@ -283,6 +286,7 @@ describe("reconcile", () => {
     fake.putSubscription({ id: "sub_old", customer: "cus_empty", status: "canceled", priceIds: ["price_pro"] });
     fake.putSubscription({ id: "sub_new", customer: "cus_paying", status: "active", priceIds: ["price_pro"] });
     await ctx.db.insert(billingSubscription).values({
+      planHistory: [],
       stripeSubscriptionId: "sub_old",
       subjectId: "93",
       stripeCustomerId: "cus_empty",

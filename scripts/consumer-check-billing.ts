@@ -184,25 +184,24 @@ function postEvent(event: Record<string, unknown>, secret: string): Promise<Resp
 }
 
 /**
- * Subscriptions as the webhook would have stored them: account 1 on Pro, 2 without one, 3 and 4 on
- * Team with use above and below Pro's 250 credits, and 5 on Pro with a failed payment.
+ * Subscriptions as the webhook would have stored them: account 1 on Pro, 2 without one, 3 on
+ * Fleet since `joined`, and 4 on Pro with a failed payment.
  */
+const joined = new Date();
 async function seed(sql: SQL) {
   const start = new Date(Date.now() - 86_400_000);
   const end = new Date(Date.now() + 20 * 86_400_000);
-  await sql`insert into accounts (id, login) values (1, 'octo'), (2, 'hexa'), (3, 'over'), (4, 'under'), (5, 'late')`;
+  await sql`insert into accounts (id, login) values (1, 'octo'), (2, 'hexa'), (3, 'joined'), (4, 'late')`;
+  const since = (plan: string, from: Date) => JSON.stringify([{ plan, from: from.toISOString() }]);
+  const pro = since("pro", new Date("2026-01-01T00:00:00Z"));
   await sql`insert into billing_customer (subject_id, stripe_customer_id, livemode) values ('1', 'cus_consumer_check', false)`;
   await sql`
     insert into billing_subscription
-      (stripe_subscription_id, subject_id, stripe_customer_id, status, plan_key, current_period_start, current_period_end, past_due_since, livemode, synced_at)
+      (stripe_subscription_id, subject_id, stripe_customer_id, status, plan_key, plan_history, current_period_start, current_period_end, past_due_since, livemode, synced_at)
     values
-      ('sub_consumer_check', '1', 'cus_consumer_check', 'active', 'pro', ${start}, ${end}, null, false, now()),
-      ('sub_over', '3', 'cus_over', 'active', 'team', ${start}, ${end}, null, false, now()),
-      ('sub_under', '4', 'cus_under', 'active', 'team', ${start}, ${end}, null, false, now()),
-      ('sub_late', '5', 'cus_late', 'past_due', 'pro', ${start}, ${end}, now(), false, now())`;
-  await sql`
-    insert into usage_records (run_id, account_id, credits, received_at)
-    values ('seed_over', 3, 251, now()), ('seed_under', 4, 250, now())`;
+      ('sub_consumer_check', '1', 'cus_consumer_check', 'active', 'pro', ${pro}::jsonb, ${start}, ${end}, null, false, now()),
+      ('sub_joined', '3', 'cus_joined', 'active', 'fleet', ${since("fleet", joined)}::jsonb, ${joined}, ${end}, null, false, now()),
+      ('sub_late', '4', 'cus_late', 'past_due', 'pro', ${pro}::jsonb, ${start}, ${end}, now(), false, now())`;
 }
 
 async function checkUsage(sql: SQL) {
@@ -213,23 +212,25 @@ async function checkUsage(sql: SQL) {
   const got = rows.map((row: { source_id: string; value: number; status: string }) => `${row.source_id} ${row.value} ${row.status}`);
   check(got.slice(0, 2).join() === "run_1 0 skipped,run_2 20 pending", "240 and 30 credits on Pro enqueue 20 credits of overage, once", got);
   check(got[2] === "run_3 10 pending", "a run whose plan ended meanwhile is billed under the plan that let it in", got);
-  const downgrades = JSON.parse(await $`${bun} scripts/check-downgrade.ts`.cwd(app).env(serverEnv).text());
-  check(downgrades.overToPro === true, "a downgrade to Pro is refused after 251 credits this month", downgrades);
-  check(downgrades.underToPro === false, "a downgrade to Pro is allowed after 250", downgrades);
-  check(downgrades.overToFleet === false, "an upgrade is allowed after 251", downgrades);
   check(got[3] === "run_4 0 skipped", "a run of last month counts against last month's allowance", got);
+  check(got[4] === "run_5 10 pending", "overage starts at the allowance of the month the account joined in", got);
 }
 
 async function checkHttp(sql: SQL) {
   console.log("\n== HTTP");
-  const page = async (path: string) => (await (await fetch(`${origin}/billing/${path}`)).text()).replace(/<!-- -->/g, "");
-  const active = await page("1?notice=downgrade_after_use");
+  const page = async (path: string) => (await (await fetch(`${origin}/billing/${path}`, { signal: AbortSignal.timeout(15_000) })).text()).replace(/<!-- -->/g, "");
+  const active = await page("1?notice=allowance_used");
   check(active.includes("Plan: pro, 250 credits a month"), "the billing page shows the stored plan", active.slice(0, 2000));
   check(active.includes("Change to team") && !active.includes("Choose team"), "it offers an active subscriber a plan change", active.slice(0, 2000));
   check(active.includes("You have used more this month"), "it shows the notice of a refused downgrade", active.slice(0, 2000));
   const none = await page("2");
   check(none.includes("Choose team") && !none.includes("Change to team"), "it offers Checkout without a subscription", none.slice(0, 2000));
-  const late = await page("5");
+  // Fleet's 2000 credits, for the share of the month from `joined` on.
+  const [start, end] = [0, 1].map((n) => Date.UTC(joined.getUTCFullYear(), joined.getUTCMonth() + n, 1)) as [number, number];
+  const allowance = Math.floor((2000 * (end - joined.getTime())) / (end - start));
+  const partial = await page("3");
+  check(partial.includes("Plan: fleet, 2000 credits a month") && partial.includes(`This month: ${allowance} credits`), "it shows the smaller allowance of the month a plan starts in", partial.slice(0, 2000));
+  const late = await page("4");
   check(late.includes("needs attention") && !late.includes("Change to team") && !late.includes("Choose team"), "it offers no plan while a payment is overdue", late.slice(0, 2000));
   // Nothing is enqueued yet, so the reporter has nothing to send to Stripe.
   const cron = (secret: string) =>

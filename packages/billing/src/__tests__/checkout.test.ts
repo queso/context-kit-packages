@@ -201,6 +201,7 @@ describe("createCheckoutSession", () => {
     "refuses a second subscription while one is %s",
     async (status) => {
       await ctx.db.insert(billingSubscription).values({
+        planHistory: [],
         stripeSubscriptionId: "sub_1",
         subjectId: "100",
         stripeCustomerId: "cus_1",
@@ -218,6 +219,7 @@ describe("createCheckoutSession", () => {
 
   test("allows a new checkout after the old subscription was canceled", async () => {
     await ctx.db.insert(billingSubscription).values({
+      planHistory: [],
       stripeSubscriptionId: "sub_1",
       subjectId: "100",
       stripeCustomerId: "cus_1",

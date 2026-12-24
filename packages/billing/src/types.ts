@@ -9,7 +9,7 @@ import type Stripe from "stripe";
 export type BillingDb = PgDatabase<PgQueryResultHKT, any>;
 
 export interface PlanDefinition {
-  /** Credits (or other units) included each billing period. A non-negative integer. */
+  /** Credits (or other units) included in a full calendar month. A non-negative integer. */
   includedUnits: number;
   /**
    * Lookup key of the plan's monthly licensed Stripe price. Every plan has one
@@ -43,6 +43,14 @@ export interface BillingConfig {
    * one sent in the last minutes can miss the invoice.
    */
   invoiceGraceHours?: number;
+  /**
+   * How many units a subject gets in a month in which its plan started, changed
+   * or ended. `"prorated"` (the default) weighs each plan by the share of the
+   * month it was held, as Stripe does with the price. `"full"` always gives the
+   * whole `includedUnits` of the current plan, also to a customer who paid for
+   * its last day.
+   */
+  allowance?: "prorated" | "full";
   /** Turn on Stripe Tax in Checkout. Off by default; see the README before enabling. */
   automaticTax?: boolean;
 }

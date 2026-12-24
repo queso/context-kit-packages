@@ -46,6 +46,9 @@ export function validateConfig(config: BillingConfig): BillingConfig {
   if (!isNonNegativeInteger(config.gracePeriodDays)) {
     throw new Error("billing config: gracePeriodDays must be a non-negative integer");
   }
+  if (config.allowance !== undefined && config.allowance !== "prorated" && config.allowance !== "full") {
+    throw new Error('billing config: allowance must be "prorated" or "full"');
+  }
   const graceHours = config.invoiceGraceHours ?? 1;
   if (!isNonNegativeInteger(graceHours) || graceHours > 72) {
     throw new Error("billing config: invoiceGraceHours must be an integer from 0 to 72");
