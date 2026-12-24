@@ -175,6 +175,12 @@ describe("meter error events", () => {
     expect((await row("zero")).status).toBe("skipped");
   });
 
+  test("a source id that looks like one of the package's idempotency keys is refused, since a report about it would name another row", async () => {
+    const lookalike = "context-kit-billing:meter:run_1";
+    await expect(enqueueUsage(ctx, { sourceId: lookalike, subjectId: "1", value: 3, occurredAt: NOW })).rejects.toThrow(/sourceId/);
+    expect(await ctx.db.select().from(billingUsageReport)).toHaveLength(0);
+  });
+
   test("errors that match no row are counted on the stored event, since Stripe lists only samples", async () => {
     await sendRuns("run_1");
     const res = await post(

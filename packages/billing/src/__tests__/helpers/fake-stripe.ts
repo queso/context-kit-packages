@@ -65,6 +65,8 @@ export interface SubscriptionSpec {
   periodStart?: number;
   periodEnd?: number;
   metadata?: Record<string, string>;
+  /** Quantity of the licensed items. Default 1. */
+  quantity?: number;
   cancelAt?: number | null;
   trialEnd?: number | null;
   /** Finalization time of the latest invoice, for past_due subscriptions. Also stored as an open invoice. */
@@ -230,7 +232,7 @@ export class FakeStripe {
         id: `si_${spec.id}_${i}`,
         subscription: spec.id,
         price: clone(price),
-        quantity: (price.recurring as Json).usage_type === "metered" ? undefined : 1,
+        quantity: (price.recurring as Json).usage_type === "metered" ? undefined : (spec.quantity ?? 1),
         current_period_start: periodStart,
         current_period_end: periodEnd,
       };
@@ -301,6 +303,11 @@ export class FakeStripe {
     return configuration;
   }
 
+  /** A deleted customer can still be retrieved, as a stub, but not used in a list filter. */
+  deleteCustomer(id: string): void {
+    this.customers.set(id, { id, object: "customer", deleted: true });
+  }
+
   putCustomer(id: string, metadata: Record<string, string> = {}): Json {
     const customer = clone(customerFixture) as Json;
     Object.assign(customer, { id, metadata, livemode: false, created: Math.floor(Date.now() / 1000) });
@@ -329,15 +336,19 @@ export class FakeStripe {
       if (old.id === price.id) continue;
       const [start, end] = [Number(item.current_period_start), Number(item.current_period_end)];
       const left = (end - this.now) / (end - start);
+      // Stripe: "When changing a subscription item's price, quantity is set to 1 unless a quantity parameter is provided."
+      const oldQuantity = Number(item.quantity ?? 1);
+      const quantity = Number(update.quantity ?? 1);
       if (prorate && sub.status !== "trialing") {
         for (const [amount, text] of [
-          [-Math.round(Number(old.unit_amount) * left), "Unused time"],
-          [Math.round(Number(price.unit_amount) * left), "Remaining time"],
+          [-Math.round(Number(old.unit_amount) * oldQuantity * left), "Unused time"],
+          [Math.round(Number(price.unit_amount) * quantity * left), "Remaining time"],
         ] as const) {
           prorations.push({ object: "line_item", id: nextId("il"), amount, currency: "usd", description: text, period: { start: this.now, end } });
         }
       }
       item.price = clone(price);
+      item.quantity = quantity;
     }
     return { items, prorations };
   }
@@ -424,7 +435,7 @@ export class FakeStripe {
     }
     if (method === "GET" && path === "/v1/customers") {
       const since = Number((params.created as Json | undefined)?.gte ?? 0);
-      return [200, paginate([...this.customers.values()].filter((c) => Number(c.created) >= since), params, path)];
+      return [200, paginate([...this.customers.values()].filter((c) => !c.deleted && Number(c.created) >= since), params, path)];
     }
     if (method === "GET" && (m = path.match(/^\/v1\/checkout\/sessions\/([^/]+)$/))) {
       const cs = this.checkoutSessions.get(m[1]!);
@@ -486,7 +497,7 @@ export class FakeStripe {
           return {
             object: "line_item",
             id: nextId("il"),
-            amount: metered ? 0 : Number(price.unit_amount),
+            amount: metered ? 0 : Number(price.unit_amount) * Number(i.quantity ?? 1),
             currency: "usd",
             parent: { type: "subscription_item_details", subscription_item_details: { proration: false } },
           };
@@ -510,6 +521,8 @@ export class FakeStripe {
       return lines ? [200, paginate(lines, params, path)] : notFound("invoice", m[1]!);
     }
     if (method === "GET" && path === "/v1/subscriptions") {
+      // A missing object named in a parameter, unlike one named in the path, is a 400.
+      if (this.customers.get(String(params.customer))?.deleted) return [400, notFound("customer", String(params.customer))[1]];
       const data = [...this.subscriptions.values()]
         .filter((s) => !params.customer || s.customer === params.customer)
         .filter((s) =>
@@ -553,6 +566,10 @@ export class FakeStripe {
       Object.assign(product, { id: nextId("prod"), name: params.name, metadata: params.metadata ?? {} });
       this.products.set(String(product.id), product);
       return [200, product];
+    }
+    if (method === "GET" && (m = path.match(/^\/v1\/prices\/([^/]+)$/))) {
+      const price = this.prices.get(m[1]!);
+      return price ? [200, price] : notFound("price", m[1]!);
     }
     if (method === "POST" && path === "/v1/prices") {
       const recurring = (params.recurring as Json | undefined) ?? {};

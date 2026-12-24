@@ -20,7 +20,7 @@ export class AlreadySubscribedError extends Error {
 /**
  * The subject's customer has an open subscription invoice, for example from one
  * that Stripe canceled after failed payments. Send the customer to `url` to pay
- * it. Voiding the invoice in Stripe lifts the refusal.
+ * it. Voiding the invoice in Stripe, or marking it uncollectible, lifts the refusal.
  */
 export class UnpaidInvoiceError extends Error {
   constructor(

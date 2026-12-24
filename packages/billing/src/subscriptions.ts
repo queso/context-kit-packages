@@ -9,7 +9,7 @@ export type SyncResult =
   | { outcome: "synced"; subjectId: string; subscriptionId: string }
   /** No billing_customer row for the customer and no subject_id metadata. */
   | { outcome: "unknown_subject"; subscriptionId: string }
-  /** metadata.subject_id names a different subject than the customer mapping. Not stored. */
+  /** metadata.subject_id names a different subject than the customer mapping. Not stored, except to refresh a row stored before. */
   | { outcome: "subject_mismatch"; subscriptionId: string };
 
 const fromUnix = (s: number | null | undefined): Date | null =>
@@ -124,16 +124,14 @@ async function storeSubscription(
   sub: Stripe.Subscription
 ): Promise<SyncResult> {
   const resolved = await resolveSubject(ctx, sub);
-  if ("problem" in resolved) return { outcome: resolved.problem, subscriptionId: sub.id };
-  const { subjectId } = resolved;
+  const customerId = idOf(sub.customer);
 
   // Usage reporting and plan changes look the customer up by subject, so a
   // subject known only from metadata is mapped here. An existing mapping stands,
   // and an ended subscription does not claim one: the subject may have moved on
   // to another customer.
-  const customerId = idOf(sub.customer);
-  if (customerId && sub.status !== "canceled" && sub.status !== "incomplete_expired") {
-    await ctx.db.insert(billingCustomer).values({ subjectId, stripeCustomerId: customerId, livemode: sub.livemode }).onConflictDoNothing();
+  if ("subjectId" in resolved && customerId && sub.status !== "canceled" && sub.status !== "incomplete_expired") {
+    await ctx.db.insert(billingCustomer).values({ subjectId: resolved.subjectId, stripeCustomerId: customerId, livemode: sub.livemode }).onConflictDoNothing();
   }
 
   // Only a licensed item can be the base. With none, there is no plan. An
@@ -145,9 +143,7 @@ async function storeSubscription(
   // Only past_due has a grace period; unpaid gives no paid plan by design (#7).
   const pastDueSince = sub.status === "past_due" ? await firstUnpaidAt(ctx, sub, now) : null;
 
-  const values = {
-    stripeSubscriptionId: sub.id,
-    subjectId,
+  const facts = {
     stripeCustomerId: customerId ?? "",
     status: sub.status,
     planKey: baseItem ? planKeyForPrice(ctx.config, baseItem.price) : null,
@@ -165,11 +161,18 @@ async function storeSubscription(
     syncedAt: now,
   };
 
-  const { stripeSubscriptionId: _id, ...updates } = values;
+  if ("problem" in resolved) {
+    // A row stored while the attribution was clear keeps its subject, and still
+    // follows Stripe. Otherwise a cancellation would never reach it, and the
+    // subject would keep a plan that has ended.
+    await ctx.db.update(billingSubscription).set(facts).where(eq(billingSubscription.stripeSubscriptionId, sub.id));
+    return { outcome: resolved.problem, subscriptionId: sub.id };
+  }
+  const { subjectId } = resolved;
   await ctx.db
     .insert(billingSubscription)
-    .values(values)
-    .onConflictDoUpdate({ target: billingSubscription.stripeSubscriptionId, set: updates });
+    .values({ stripeSubscriptionId: sub.id, subjectId, ...facts })
+    .onConflictDoUpdate({ target: billingSubscription.stripeSubscriptionId, set: { subjectId, ...facts } });
 
   return { outcome: "synced", subjectId, subscriptionId: sub.id };
 }
@@ -198,6 +201,27 @@ export async function syncSubscription(
   });
 }
 
+function isResourceMissing(err: unknown): boolean {
+  return (err as { code?: unknown } | null)?.code === "resource_missing";
+}
+
+/**
+ * Every subscription of a customer, canceled ones included. None for a customer
+ * that was deleted in Stripe, which cancels its subscriptions. A customer Stripe
+ * does not know at all stays an error: the key may be of another account.
+ */
+export async function listSubscriptions(ctx: BillingContext, customerId: string): Promise<Stripe.Subscription[]> {
+  const subs: Stripe.Subscription[] = [];
+  try {
+    for await (const sub of ctx.stripe.subscriptions.list({ customer: customerId, status: "all", limit: 100 })) subs.push(sub);
+  } catch (err) {
+    if (!isResourceMissing(err)) throw err;
+    const customer = await ctx.stripe.customers.retrieve(customerId).catch(() => null);
+    if (!customer?.deleted) throw err;
+  }
+  return subs;
+}
+
 /**
  * Re-syncs every subscription of a customer, canceled ones included. The list
  * API (read-after-write consistent, unlike search) supplies the ids; each one
@@ -207,11 +231,8 @@ export async function syncCustomerSubscriptions(
   ctx: BillingContext,
   customerId: string
 ): Promise<SyncResult[]> {
-  const ids: string[] = [];
-  for await (const sub of ctx.stripe.subscriptions.list({ customer: customerId, status: "all", limit: 100 })) {
-    ids.push(sub.id);
-  }
+  const subs = await listSubscriptions(ctx, customerId);
   const results: SyncResult[] = [];
-  for (const id of ids) results.push(await syncSubscription(ctx, id));
+  for (const { id } of subs) results.push(await syncSubscription(ctx, id));
   return results;
 }

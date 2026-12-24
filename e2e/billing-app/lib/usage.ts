@@ -24,6 +24,18 @@ export async function creditsUsed(accountId: number, at: Date, exceptRunId = "",
   return Number(total?.credits ?? 0)
 }
 
+/**
+ * True when a change to `plan` would shrink the allowance below what the account has used this month.
+ * A downgrade gives money back for the days left, so it must not follow use of the larger allowance.
+ */
+export async function isDowngradeAfterUse(accountId: number, plan: string) {
+  const billing = getBilling()
+  const allowance = billing.config.plans[plan]?.includedUnits
+  if (allowance === undefined) return false // changePlan refuses an unknown plan
+  const { includedUnits } = await billing.getEntitlement(String(accountId))
+  return allowance < includedUnits && (await creditsUsed(accountId, new Date())) > allowance
+}
+
 /** `admitted` is the entitlement from when the run was let in. Store it with the run. */
 export async function recordUsage(
   run: typeof usageRecords.$inferInsert,

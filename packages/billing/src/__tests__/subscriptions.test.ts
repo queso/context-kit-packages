@@ -230,6 +230,29 @@ describe("syncSubscription", () => {
     expect(await rows()).toHaveLength(0);
   });
 
+  test("a stored subscription whose metadata was changed to another subject is refreshed and keeps its subject", async () => {
+    await ctx.db.insert(billingCustomer).values({ subjectId: "real", stripeCustomerId: "cus_m", livemode: false });
+    fake.putSubscription({ id: "sub_m", customer: "cus_m", status: "active", priceIds: ["price_pro"], metadata: { subject_id: "real" } });
+    await syncSubscription(ctx, "sub_m");
+
+    fake.putSubscription({ id: "sub_m", customer: "cus_m", status: "canceled", priceIds: ["price_pro"], metadata: { subject_id: "other" } });
+
+    expect(await syncSubscription(ctx, "sub_m")).toEqual({ outcome: "subject_mismatch", subscriptionId: "sub_m" });
+    expect(await rows()).toEqual([expect.objectContaining({ subjectId: "real", status: "canceled" })]);
+  });
+
+  test("a stored subscription whose mapping and metadata are gone is refreshed and keeps its subject", async () => {
+    fake.putSubscription({ id: "sub_m", customer: "cus_m", status: "active", priceIds: ["price_pro"], metadata: { subject_id: "real" } });
+    await syncSubscription(ctx, "sub_m");
+    await ctx.db.delete(billingCustomer);
+
+    fake.putSubscription({ id: "sub_m", customer: "cus_m", status: "canceled", priceIds: ["price_pro"] });
+
+    expect(await syncSubscription(ctx, "sub_m")).toEqual({ outcome: "unknown_subject", subscriptionId: "sub_m" });
+    expect(await rows()).toEqual([expect.objectContaining({ subjectId: "real", status: "canceled" })]);
+    expect(await ctx.db.select().from(billingCustomer)).toHaveLength(0);
+  });
+
   test("an unmapped customer's subject_id metadata attributes a subscription that has none of its own", async () => {
     fake.putCustomer("cus_c", { subject_id: "cm1" });
     fake.putSubscription({ id: "sub_c", customer: "cus_c", status: "active", priceIds: ["price_pro"] });

@@ -222,8 +222,13 @@ function isThinEvent(raw: string): boolean {
  *
  * ```ts
  * // app/api/billing/webhook/route.ts
- * export const POST = billing.webhookHandler;
+ * export async function POST(request: Request) {
+ *   return getBilling().webhookHandler(request);
+ * }
  * ```
+ *
+ * `getBilling` is the app's function that calls `createBilling` on first use, so a
+ * build without the Stripe variables does not fail.
  *
  * It reads the raw body with `request.text()`, which signature verification
  * needs, verifies with stripe-node's async verifiers (which work with Node and

@@ -66,10 +66,14 @@ export interface PlanChangeResult {
   synced: boolean;
 }
 
-/** The parameters of an items update that swaps the licensed price and nothing else. */
-function swapParams(itemId: string, priceId: string) {
+/**
+ * The parameters of an items update that swaps the licensed price and nothing
+ * else. The quantity is repeated, because Stripe sets it to 1 when the price
+ * changes and no quantity is sent.
+ */
+function swapParams(itemId: string, priceId: string, quantity: number | undefined) {
   return {
-    items: [{ id: itemId, price: priceId }],
+    items: [{ id: itemId, price: priceId, ...(quantity === undefined ? {} : { quantity }) }],
     proration_behavior: "create_prorations" as const,
   };
 }
@@ -80,8 +84,8 @@ function swapParams(itemId: string, priceId: string) {
  * where it is for a price with the same interval. Separate from changePlan so
  * its shape can be checked against stripe-mock.
  */
-export function buildPlanChangeParams(itemId: string, priceId: string): Stripe.SubscriptionUpdateParams {
-  return swapParams(itemId, priceId);
+export function buildPlanChangeParams(itemId: string, priceId: string, quantity?: number): Stripe.SubscriptionUpdateParams {
+  return swapParams(itemId, priceId, quantity);
 }
 
 /** The matching preview request. */
@@ -90,11 +94,12 @@ export function buildPlanPreviewParams(input: {
   subscription: string;
   itemId: string;
   priceId: string;
+  quantity?: number;
 }): Stripe.InvoiceCreatePreviewParams {
   return {
     customer: input.customer,
     subscription: input.subscription,
-    subscription_details: swapParams(input.itemId, input.priceId),
+    subscription_details: swapParams(input.itemId, input.priceId, input.quantity),
   };
 }
 
@@ -170,7 +175,7 @@ export async function previewPlanChange(ctx: BillingContext, input: PlanChangeIn
   const lookupKey = targetLookupKey(ctx, input);
   const { sub, customerId, item, priceId, fromPlan } = await planChange(ctx, ctx.db, input, lookupKey);
   const invoice = await ctx.stripe.invoices.createPreview(
-    buildPlanPreviewParams({ customer: customerId, subscription: sub.id, itemId: item.id, priceId })
+    buildPlanPreviewParams({ customer: customerId, subscription: sub.id, itemId: item.id, priceId, quantity: item.quantity })
   );
 
   // Stripe: "The recommended way to get only the prorations being previewed on
@@ -220,7 +225,7 @@ export async function changePlan(ctx: BillingContext, input: PlanChangeInput): P
       await billingLock(tx, "checkout:" + input.subjectId);
       const { sub, item, priceId, fromPlan } = await planChange(ctx, tx, input, lookupKey);
       try {
-        await ctx.stripe.subscriptions.update(sub.id, buildPlanChangeParams(item.id, priceId), {
+        await ctx.stripe.subscriptions.update(sub.id, buildPlanChangeParams(item.id, priceId, item.quantity), {
           // One key per call. It covers stripe-node's own retries of this request.
           // It is not derived from the two plans alone, because Stripe replays a
           // key's saved response for at least 24 hours: changing pro to team, back,

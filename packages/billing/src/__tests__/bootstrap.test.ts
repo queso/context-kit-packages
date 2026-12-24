@@ -207,6 +207,31 @@ describe("bootstrapCatalog", () => {
     expect(fake.requests.filter((r) => r.method === "POST")).toHaveLength(0);
   });
 
+  test.each([
+    ["a yearly price", { interval: "year" }],
+    ["a price for every 3 months", { interval_count: 3 }],
+    ["a metered price", { usage_type: "metered" }],
+    ["a one-time price", null],
+  ])("%s under a plan's lookup key is refused before anything is created", async (_name, recurring) => {
+    const price = fake.addPrice({ id: "price_wrong", lookupKey: "test_pro_monthly", unitAmount: 2900 });
+    price.recurring = recurring && { ...(price.recurring as object), ...recurring };
+    await expect(bootstrapCatalog(fake.client(), testConfig, catalog)).rejects.toThrow(/price_wrong \(test_pro_monthly\).*monthly/);
+    expect(fake.requests.filter((r) => r.method === "POST")).toHaveLength(0);
+  });
+
+  test("an overage price that is not monthly is refused", async () => {
+    const { prices } = await bootstrapCatalog(fake.client(), testConfig, catalog);
+    (fake.prices.get(prices.overage!)!.recurring as Record<string, unknown>).interval = "year";
+    await expect(bootstrapCatalog(fake.client(), testConfig, catalog)).rejects.toThrow(/test_credit_overage.*monthly/);
+  });
+
+  test.each(["pro", "overage"])("a %s price archived within the 24 hours Stripe replays its creation is refused, not returned", async (name) => {
+    const { prices } = await bootstrapCatalog(fake.client(), testConfig, catalog);
+    // Stripe answers the repeated create with the first response, in which the price is still active.
+    fake.prices.set(prices[name]!, { ...fake.prices.get(prices[name]!)!, active: false });
+    await expect(bootstrapCatalog(fake.client(), testConfig, catalog)).rejects.toThrow(new RegExp(`${prices[name]}.*archived`));
+  });
+
   test("an upper-case currency in the catalog is the same currency", async () => {
     await bootstrapCatalog(fake.client(), testConfig, { ...catalog, currency: "USD" });
     expect((await bootstrapCatalog(fake.client(), testConfig, { ...catalog, currency: "USD" })).created).toEqual([]);

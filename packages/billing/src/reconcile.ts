@@ -3,7 +3,7 @@ import type Stripe from "stripe";
 import { billingLock } from "./locks.js";
 import { billingCustomer, billingSubscription } from "./schema/postgres.js";
 import { redact } from "./redact.js";
-import { syncCustomerSubscriptions, syncSubscription } from "./subscriptions.js";
+import { listSubscriptions, syncCustomerSubscriptions, syncSubscription, type SyncResult } from "./subscriptions.js";
 import type { BillingContext } from "./types.js";
 
 export interface ReconcileSummary {
@@ -30,18 +30,15 @@ export class ReconcileError extends Error {
 // These per-candidate checks run only for subjects with several tagged customers
 // (after a lost mapping). Bounded-concurrency reconcile is a planned follow-up.
 async function hasLiveSubscription(ctx: BillingContext, customerId: string): Promise<boolean> {
-  for await (const s of ctx.stripe.subscriptions.list({ customer: customerId, status: "all", limit: 100 })) {
-    if (s.status !== "canceled" && s.status !== "incomplete_expired") return true;
-  }
-  return false;
+  return (await listSubscriptions(ctx, customerId)).some((s) => s.status !== "canceled" && s.status !== "incomplete_expired");
 }
 
 /** Among customers sharing a subject: one with a live subscription, else the oldest. */
-async function chooseCustomer(ctx: BillingContext, candidates: Stripe.Customer[]): Promise<Stripe.Customer> {
+async function chooseCustomer(candidates: Stripe.Customer[], isLive: (customerId: string) => Promise<boolean>): Promise<Stripe.Customer> {
   const oldestFirst = [...candidates].sort((a, b) => a.created - b.created);
   if (oldestFirst.length === 1) return oldestFirst[0]!;
   for (const customer of oldestFirst) {
-    if (await hasLiveSubscription(ctx, customer.id)) return customer;
+    if (await isLive(customer.id)) return customer;
   }
   return oldestFirst[0]!;
 }
@@ -73,6 +70,13 @@ async function removeVanishedSubscriptions(ctx: BillingContext, customerId: stri
   }
 }
 
+/** Syncs every subscription of a customer, listed by Stripe or only stored here. */
+async function syncCustomer(ctx: BillingContext, customerId: string): Promise<SyncResult[]> {
+  const results = await syncCustomerSubscriptions(ctx, customerId);
+  await removeVanishedSubscriptions(ctx, customerId, new Set(results.map((r) => r.subscriptionId)));
+  return results;
+}
+
 /**
  * Rebuilds the stored billing state from Stripe. Safe to run at any time; use
  * it on a schedule or whenever the local tables are suspected to be wrong.
@@ -92,7 +96,8 @@ export async function reconcile(
   const summary: ReconcileSummary = { customers: 0, subscriptions: 0, unknownSubject: 0, repairedCustomers: 0, duplicateSubjects: 0 };
 
   const extraCustomerIds = new Set<string>();
-  const failures: { customerId: string; error: unknown }[] = [];
+  // The first failure of each customer.
+  const failed = new Map<string, unknown>();
 
   if (options.repairCustomers) {
     const mapped = new Map(
@@ -108,11 +113,13 @@ export async function reconcile(
       bySubject.set(subjectId, [...(bySubject.get(subjectId) ?? []), customer]);
     }
     for (const [subjectId, candidates] of bySubject) {
+      let current = candidates[0]!.id;
+      const isLive = (customerId: string) => hasLiveSubscription(ctx, (current = customerId));
       try {
         if (candidates.length > 1) summary.duplicateSubjects++;
         const mappedId = mapped.get(subjectId);
         if (!mappedId) {
-          const customer = await chooseCustomer(ctx, candidates);
+          const customer = await chooseCustomer(candidates, isLive);
           const inserted = await ctx.db
             .insert(billingCustomer)
             .values({ subjectId, stripeCustomerId: customer.id, livemode: customer.livemode })
@@ -125,11 +132,13 @@ export async function reconcile(
         const others = candidates.filter((c) => c.id !== mappedId);
         if (others.length === 0) continue;
         for (const c of others) extraCustomerIds.add(c.id);
-        if (await hasLiveSubscription(ctx, mappedId)) continue;
+        if (await isLive(mappedId)) continue;
         const live: Stripe.Customer[] = [];
-        for (const c of others) if (await hasLiveSubscription(ctx, c.id)) live.push(c);
+        for (const c of others) if (await isLive(c.id)) live.push(c);
         if (live.length === 1) {
-          // The old customer keeps being synced so its canceled subscriptions are not left stale.
+          // First, so its canceled subscriptions are not left stale. If this fails the
+          // mapping stays, because only the mapping may lead a later run to this customer.
+          await syncCustomer(ctx, (current = mappedId));
           extraCustomerIds.add(mappedId);
           // Under the lock ensureCustomer takes, and only if the mapping still points
           // at the customer this decision was based on.
@@ -143,7 +152,7 @@ export async function reconcile(
         }
       } catch (error) {
         for (const c of candidates) extraCustomerIds.add(c.id);
-        failures.push({ customerId: candidates[0]!.id, error });
+        failed.set(current, error);
       }
     }
   }
@@ -153,17 +162,15 @@ export async function reconcile(
   for (const id of ids) {
     summary.customers++;
     try {
-      const results = await syncCustomerSubscriptions(ctx, id);
-      for (const result of results) {
+      for (const result of await syncCustomer(ctx, id)) {
         if (result.outcome === "synced") summary.subscriptions++;
         else summary.unknownSubject++;
       }
-      await removeVanishedSubscriptions(ctx, id, new Set(results.map((r) => r.subscriptionId)));
     } catch (error) {
       // The customers after this one still need their repair.
-      failures.push({ customerId: id, error });
+      if (!failed.has(id)) failed.set(id, error);
     }
   }
-  if (failures.length > 0) throw new ReconcileError(failures, summary);
+  if (failed.size > 0) throw new ReconcileError([...failed].map(([customerId, error]) => ({ customerId, error })), summary);
   return summary;
 }

@@ -59,7 +59,7 @@ describe("changePlan", () => {
     expect(result).toEqual({ subscriptionId: "sub_1", fromPlan: "pro", toPlan: "team", synced: true });
     // The whole request: anything more could move the anchor or touch the metered item.
     expect(updates().map((r) => r.params)).toEqual([
-      { items: [{ id: before[0]!.id, price: "price_team" }], proration_behavior: "create_prorations" },
+      { items: [{ id: before[0]!.id, price: "price_team", quantity: "1" }], proration_behavior: "create_prorations" },
     ]);
     const after = stripeItems();
     expect(after).toHaveLength(2);
@@ -254,7 +254,7 @@ describe("previewPlanChange", () => {
     expect(req?.params).toEqual({
       customer: "cus_1",
       subscription: "sub_1",
-      subscription_details: { items: [{ id: "si_sub_1_0", price: "price_team" }], proration_behavior: "create_prorations" },
+      subscription_details: { items: [{ id: "si_sub_1_0", price: "price_team", quantity: "1" }], proration_behavior: "create_prorations" },
     });
     expect(updates()).toHaveLength(0);
     expect(JSON.stringify(stripeItems())).toBe(itemsBefore);
@@ -288,4 +288,14 @@ describe("previewPlanChange", () => {
     const charged = fake.pendingProrations.get("sub_1")!.reduce((sum, l) => sum + Number(l.amount), 0);
     expect(charged).toBe(prorationAmount);
   });
+});
+
+test("a quantity above 1 is kept, in the preview and in the change", async () => {
+  await subscribed({ quantity: 3 });
+  const preview = await previewPlanChange(ctx, { subjectId: "100", plan: "team" });
+  // Half a month of three times the difference between 7900 and 2900.
+  expect(preview.prorationAmount).toBe(7500);
+
+  await changePlan(ctx, { subjectId: "100", plan: "team" });
+  expect(stripeItems()[0]).toMatchObject({ price: { id: "price_team" }, quantity: 3 });
 });

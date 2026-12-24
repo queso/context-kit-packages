@@ -29,6 +29,32 @@ function assertAmount(name: string, n: number) {
   if (!Number.isInteger(n) || n <= 0) throw new Error(`${name}.unitAmount must be a positive integer`);
 }
 
+/** Checkout and changePlan need every price to renew each month. A plan is charged per subscription, the overage by the meter. */
+function assertMonthly(price: Stripe.Price, lookupKey: string, usageType: "licensed" | "metered") {
+  const { interval, interval_count: count, usage_type: usage } = price.recurring ?? {};
+  if (interval === "month" && count === 1 && usage === usageType) return;
+  throw new Error(
+    `Price ${price.id} (${lookupKey}) must be a monthly ${usageType} price, but it is ${
+      price.recurring ? `${usage}, every ${count} ${interval}` : "one-time"
+    }; archive it or point the config at the right price`
+  );
+}
+
+/**
+ * Creates a price and returns its id. For 24 hours Stripe answers a repeated
+ * create with the first response, so a price archived since then would be
+ * returned as active.
+ */
+async function createPrice(stripe: Stripe, params: Stripe.PriceCreateParams, options: Stripe.RequestOptions): Promise<string> {
+  const { id } = await stripe.prices.create(params, options);
+  if (!(await stripe.prices.retrieve(id)).active) {
+    throw new Error(
+      `Price ${id} (${params.lookup_key}) was created less than 24 hours ago and has been archived; unarchive it, or create its replacement in Stripe with the same lookup key`
+    );
+  }
+  return id;
+}
+
 /** Stripe bills the wrong amount if a reused meter does not sum a per-customer `value`, so check it. */
 function assertMeterSettings(meter: Stripe.Billing.Meter) {
   const bad = (setting: string, want: string, got: unknown) => {
@@ -116,6 +142,11 @@ export async function bootstrapCatalog(
     }
   }
 
+  for (const lookupKey of lookupKeys) {
+    const price = byPrice.get(lookupKey);
+    if (price) assertMonthly(price, lookupKey, lookupKey === config.overage.priceLookupKey ? "metered" : "licensed");
+  }
+
   // An existing price keeps billing its own amount whatever the catalog says, so
   // a difference is an error rather than something a run could appear to apply.
   const amounts = [...paid.map(([planKey, p]) => [p.priceLookupKey!, catalog.plans[planKey]!.unitAmount] as const), [config.overage.priceLookupKey, catalog.overage.unitAmount] as const];
@@ -159,7 +190,8 @@ export async function bootstrapCatalog(
       { name: catalog.plans[planKey]!.productName, metadata: { plan_key: planKey } },
       key("product", lookupKey)
     );
-    const price = await stripe.prices.create(
+    const priceId = await createPrice(
+      stripe,
       {
         product: product.id,
         currency: catalog.currency,
@@ -170,8 +202,8 @@ export async function bootstrapCatalog(
       },
       key("price", lookupKey)
     );
-    created.push(`product ${product.id}`, `price ${price.id} (${lookupKey})`);
-    prices[planKey] = price.id;
+    created.push(`product ${product.id}`, `price ${priceId} (${lookupKey})`);
+    prices[planKey] = priceId;
   }
 
   if (overageFound) {
@@ -181,7 +213,8 @@ export async function bootstrapCatalog(
       { name: catalog.overage.productName },
       key("product", config.overage.priceLookupKey)
     );
-    const price = await stripe.prices.create(
+    const priceId = await createPrice(
+      stripe,
       {
         product: product.id,
         currency: catalog.currency,
@@ -191,8 +224,8 @@ export async function bootstrapCatalog(
       },
       key("price", config.overage.priceLookupKey)
     );
-    created.push(`product ${product.id}`, `price ${price.id} (${config.overage.priceLookupKey})`);
-    prices.overage = price.id;
+    created.push(`product ${product.id}`, `price ${priceId} (${config.overage.priceLookupKey})`);
+    prices.overage = priceId;
   }
 
   const portal = await bootstrapPortal(stripe, config, catalog.portal);

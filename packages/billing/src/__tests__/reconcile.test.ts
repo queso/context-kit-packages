@@ -116,6 +116,74 @@ describe("reconcile", () => {
     expect((await ctx.db.select().from(billingSubscription)).map((r) => r.subjectId)).toEqual(["b"]);
   });
 
+  test("with repairCustomers, a failure names the customer that failed, once", async () => {
+    fake.putCustomer("cus_a1", { subject_id: "a" });
+    fake.putCustomer("cus_a2", { subject_id: "a" });
+    fake.failNext((r) => r.path === "/v1/subscriptions" && r.params.customer === "cus_a2", 500, 10);
+
+    const error = await reconcile(ctx, { repairCustomers: true }).catch((e) => e);
+
+    expect(error.failures).toEqual([{ customerId: "cus_a2", error: expect.any(Error) }]);
+  });
+
+  test("a mapped customer that was deleted in Stripe is not a failure, and its rows are refreshed", async () => {
+    await ctx.db.insert(billingCustomer).values({ subjectId: "1", stripeCustomerId: "cus_1", livemode: false });
+    fake.putSubscription({ id: "sub_1", customer: "cus_1", status: "active", priceIds: ["price_pro"] });
+    await reconcile(ctx);
+    // Deleting a customer cancels its subscriptions, which can still be retrieved.
+    fake.deleteCustomer("cus_1");
+    fake.putSubscription({ id: "sub_1", customer: "cus_1", status: "canceled", priceIds: ["price_pro"] });
+
+    await reconcile(ctx);
+
+    expect((await ctx.db.select().from(billingSubscription)).map((r) => r.status)).toEqual(["canceled"]);
+  });
+
+  test("a customer the key cannot see at all stays a failure, and its rows stay", async () => {
+    await ctx.db.insert(billingCustomer).values({ subjectId: "1", stripeCustomerId: "cus_1", livemode: false });
+    fake.putSubscription({ id: "sub_1", customer: "cus_1", status: "active", priceIds: ["price_pro"] });
+    await reconcile(ctx);
+    // What a key of another Stripe account sees.
+    fake.subscriptions.clear();
+    fake.failNext((r) => r.path === "/v1/subscriptions", 400, 1, {
+      error: { type: "invalid_request_error", code: "resource_missing", message: "No such customer: 'cus_1'" },
+    });
+
+    await expect(reconcile(ctx)).rejects.toBeInstanceOf(ReconcileError);
+    expect(await ctx.db.select().from(billingSubscription)).toHaveLength(1);
+  });
+
+  test("with repairCustomers, moves the mapping away from a customer that was deleted in Stripe", async () => {
+    await ctx.db.insert(billingCustomer).values({ subjectId: "1", stripeCustomerId: "cus_gone", livemode: false });
+    fake.deleteCustomer("cus_gone");
+    fake.putCustomer("cus_paying", { subject_id: "1" });
+    fake.putSubscription({ id: "sub_paid", customer: "cus_paying", status: "active", priceIds: ["price_pro"] });
+
+    await reconcile(ctx, { repairCustomers: true });
+
+    expect((await ctx.db.select().from(billingCustomer)).map((r) => r.stripeCustomerId)).toEqual(["cus_paying"]);
+  });
+
+  test("a mapping is not moved while the old customer cannot be synced, since no later run would look at that customer", async () => {
+    // The old customer has no tag, so only the mapping leads to it.
+    await ctx.db.insert(billingCustomer).values({ subjectId: "1", stripeCustomerId: "cus_old", livemode: false });
+    fake.putCustomer("cus_old", {});
+    fake.putSubscription({ id: "sub_old", customer: "cus_old", status: "active", priceIds: ["price_pro"] });
+    await reconcile(ctx);
+    fake.putSubscription({ id: "sub_old", customer: "cus_old", status: "canceled", priceIds: ["price_pro"] });
+    fake.putCustomer("cus_new", { subject_id: "1" });
+    fake.putSubscription({ id: "sub_new", customer: "cus_new", status: "active", priceIds: ["price_pro"] });
+    fake.failNext((r) => r.path === "/v1/subscriptions/sub_old", 500);
+
+    await expect(reconcile(ctx, { repairCustomers: true })).rejects.toBeInstanceOf(ReconcileError);
+    expect((await ctx.db.select().from(billingCustomer)).map((r) => r.stripeCustomerId)).toEqual(["cus_old"]);
+
+    await reconcile(ctx, { repairCustomers: true });
+    expect((await ctx.db.select().from(billingCustomer)).map((r) => r.stripeCustomerId)).toEqual(["cus_new"]);
+    const statuses = (await ctx.db.select().from(billingSubscription)).map((r) => `${r.stripeSubscriptionId} ${r.subjectId} ${r.status}`);
+    expect(statuses.sort()).toEqual(["sub_new 1 active", "sub_old 1 canceled"]);
+  });
+
   test("with repairCustomers, restores a lost mapping from the customer's subject_id metadata", async () => {
     fake.putCustomer("cus_lost", { subject_id: "77" });
     fake.putCustomer("cus_foreign", {});

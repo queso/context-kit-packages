@@ -10,7 +10,7 @@ The design, with the Stripe documentation it relies on, is in [issue #7](https:/
 - **Plans.** Stripe holds products and amounts. The app's config maps each plan to a price `lookup_key` and the units it includes per period.
 - **Overage.** One metered per-unit price, shared by every plan, fed by a Billing Meter. The app decides how much of each usage record is above the allowance (`computeOverage`) and enqueues it; a reporter sends it to Stripe.
 - **State.** Webhooks never apply their payload. Each event names an object; the package fetches it from Stripe and replaces the stored row, so repeated and out-of-order deliveries converge on Stripe's current state. Fetch and store for one subscription run under a Postgres advisory lock keyed on its id, so two concurrent deliveries cannot leave the older state stored.
-- **Subject of a subscription.** The `billing_customer` mapping decides it; the subscription's `metadata.subject_id` is only a fallback for a customer not mapped yet. If the two disagree, the subscription is not stored and the event is flagged `subject_mismatch`. An event whose subject is not known yet is answered with 500 and left unprocessed, so Stripe retries it once the customer is mapped.
+- **Subject of a subscription.** The `billing_customer` mapping decides it; the subscription's `metadata.subject_id` is only a fallback for a customer not mapped yet. If the two disagree, the event is flagged `subject_mismatch` and a new subscription is not stored. One that was stored before keeps its subject and still follows Stripe, so a cancellation ends the plan. An event whose subject is not known yet is answered with 500 and left unprocessed, so Stripe retries it once the customer is mapped.
 
 Stripe API version: `2026-12-16.endive`, pinned to match stripe-node 23.4.0.
 
@@ -189,7 +189,7 @@ import { AlreadySubscribedError, PlanChangeError, UnpaidInvoiceError } from "@co
 import { redirect } from "next/navigation"
 import { requireAccountAdmin } from "@/lib/auth" // your own check
 import { getBilling } from "@/lib/billing"
-import { creditsUsed } from "@/lib/usage"
+import { isDowngradeAfterUse } from "@/lib/usage"
 
 const billingUrl = (accountId: number) => `${process.env.SITE_URL}/billing/${accountId}`
 
@@ -225,20 +225,14 @@ export async function openPortal(formData: FormData) {
 
 export async function changePlan(formData: FormData) {
   const account = await requireAccountAdmin(formData.get("accountId"))
-  const billing = getBilling()
-  const subjectId = String(account.id)
   const plan = String(formData.get("plan"))
-
-  // A downgrade gives money back for the days left, so it must not follow use of the larger allowance.
-  const allowance = billing.config.plans[plan]?.includedUnits
-  const { includedUnits } = await billing.getEntitlement(subjectId)
-  if (allowance !== undefined && allowance < includedUnits && (await creditsUsed(account.id, new Date())) > allowance) {
+  if (await isDowngradeAfterUse(account.id, plan)) {
     redirect(`${billingUrl(account.id)}?notice=downgrade_after_use`)
   }
 
   let notice = "plan_changed"
   try {
-    await billing.changePlan({ subjectId, plan })
+    await getBilling().changePlan({ subjectId: String(account.id), plan })
   } catch (error) {
     if (!(error instanceof PlanChangeError)) throw error
     notice = error.reason
@@ -266,25 +260,46 @@ import { getBilling } from "@/lib/billing"
 
 const day = (date: Date | null) => date?.toISOString().slice(0, 10)
 
-export default async function BillingPage({ params }: { params: Promise<{ accountId: string }> }) {
-  const account = await requireAccountAdmin((await params).accountId)
+/** What the actions and the change page put in `?notice=`. */
+const notices = new Map([
+  ["plan_changed", "Your plan has been changed."],
+  ["current_plan", "You are already on that plan."],
+  ["already_subscribed", "You already have a subscription. Change its plan instead."],
+  ["unpaid_invoice", "Pay your open invoice before you subscribe again."],
+  ["downgrade_after_use", "You have used more this month than that plan includes. You can change to it next month."],
+  ["no_active_subscription", "The plan can only be changed while the subscription is active."],
+  ["unsupported_subscription", "This subscription cannot be changed here. Please contact us."],
+  ["unknown_plan", "That plan does not exist."],
+])
+
+export default async function BillingPage(props: {
+  params: Promise<{ accountId: string }>
+  searchParams: Promise<{ notice?: string }>
+}) {
+  const account = await requireAccountAdmin((await props.params).accountId)
+  const notice = notices.get((await props.searchParams).notice ?? "")
   const billing = getBilling()
   const status = await billing.getBillingStatus(String(account.id))
-  // A canceled or never finished subscription needs a new Checkout. Any other one is changed in place.
-  const subscribed = status.status !== null && !["canceled", "incomplete_expired"].includes(status.status)
+  // Without a subscription, or after one that ended, a plan starts with Checkout.
+  const checkout = status.status === null || ["canceled", "incomplete_expired"].includes(status.status)
+  // An active one is changed in place. Any other one, such as past_due, has to be put right first.
+  const change = status.status === "active" || status.status === "trialing"
 
   return (
     <main>
+      {notice && <p role="status">{notice}</p>}
       <p>
         Plan: {status.plan ?? "none"}, {status.includedUnits} credits a month
       </p>
       {status.inGracePeriod && <p>Payment failed. The plan stops on {day(status.graceEndsAt)}.</p>}
       {status.cancelAt && <p>Ends on {day(status.cancelAt)}.</p>}
 
-      {Object.keys(billing.config.plans)
-        .filter((plan) => plan !== status.plan)
-        .map((plan) =>
-          subscribed ? (
+      {!checkout && !change && <p>Your subscription needs attention before you can change plans. Check your card and invoices below.</p>}
+
+      {Object.entries(billing.config.plans)
+        .filter(([plan, { priceLookupKey }]) => plan !== status.plan && priceLookupKey && (checkout || change))
+        .map(([plan]) =>
+          change ? (
             <Link key={plan} href={`/billing/${account.id}/change?plan=${plan}`}>
               Change to {plan}
             </Link>
@@ -309,7 +324,7 @@ export default async function BillingPage({ params }: { params: Promise<{ accoun
 }
 ```
 
-The app can also show a message for the `notice` value the actions add to the URL.
+Plan changes are offered only while the subscription is active. With an overdue payment the page leaves the portal button, where the customer can pay.
 
 The plan change page shows the price before the customer confirms:
 
@@ -365,8 +380,10 @@ export default async function CheckoutSuccessPage(props: {
 }) {
   const account = await requireAccountAdmin((await props.params).accountId)
   const { session_id: sessionId } = await props.searchParams
-  const synced = sessionId && (await getBilling().completeCheckout(sessionId, { subjectId: String(account.id) }))
-  if (synced) redirect(`/billing/${account.id}`)
+  const synced = sessionId ? await getBilling().completeCheckout(sessionId, { subjectId: String(account.id) }) : null
+  if (synced?.outcome === "synced") redirect(`/billing/${account.id}`)
+  // The subscription exists, but its metadata in Stripe names another account, so it was not stored.
+  if (synced) return <p>We could not connect your subscription to this account. Please contact us.</p>
   return <p>Your payment is still being processed. Your plan starts as soon as it goes through.</p>
 }
 ```
@@ -417,6 +434,18 @@ export async function creditsUsed(accountId: number, at: Date, exceptRunId = "",
   return Number(total?.credits ?? 0)
 }
 
+/**
+ * True when a change to `plan` would shrink the allowance below what the account has used this month.
+ * A downgrade gives money back for the days left, so it must not follow use of the larger allowance.
+ */
+export async function isDowngradeAfterUse(accountId: number, plan: string) {
+  const billing = getBilling()
+  const allowance = billing.config.plans[plan]?.includedUnits
+  if (allowance === undefined) return false // changePlan refuses an unknown plan
+  const { includedUnits } = await billing.getEntitlement(String(accountId))
+  return allowance < includedUnits && (await creditsUsed(accountId, new Date())) > allowance
+}
+
 /** `admitted` is the entitlement from when the run was let in. Store it with the run. */
 export async function recordUsage(
   run: typeof usageRecords.$inferInsert,
@@ -446,7 +475,7 @@ export async function recordUsage(
 - `usageRecords` is the app's own ledger table, with one row per run and the run id as primary key.
 - The month is the UTC calendar month, which is Stripe's billing period for subscriptions this package creates.
 - Credits paid for by a trial or launch grant are not part of the plan's allowance. Leave them out of both `usedBefore` and `units`.
-- `sourceId` must be unique across all subjects, printable ASCII, and at most 100 characters. An id that a customer can choose needs the subject in front of it.
+- `sourceId` must be unique across all subjects, printable ASCII, and at most 100 characters. It must not start with `context-kit-billing:meter:`. An id that a customer can choose needs the subject in front of it.
 
 Then send what is enqueued. Call this route every minute from your scheduler (Vercel Cron, a Kubernetes CronJob, or any other that can send a header) with `Authorization: Bearer <CRON_SECRET>`:
 
@@ -492,7 +521,7 @@ These are account settings that Stripe's API does not cover, so they are set by 
 | Setting | Where | Value |
 |---------|-------|-------|
 | Invoice finalization grace period | [Settings, Billing, Invoices](https://dashboard.stripe.com/settings/billing/invoice): "Invoice finalization grace period", edit the "Account default" row | 24 hours. Stripe's default is 1 hour and the maximum is 72. Usage reported after an invoice finalizes is never billed. `invoiceGraceHours` in the config is one hour less, because Stripe processes usage after accepting it |
-| After the last failed retry | [Billing, Revenue recovery, Retries](https://dashboard.stripe.com/revenue_recovery/retries) | Cancel the subscription. The customer can then go through Checkout again, after paying the open invoice: `createCheckoutSession` throws `UnpaidInvoiceError` until it is paid or voided. The overage of the month in which Stripe cancels is lost, see [Immediate cancellation](#immediate-cancellation). "Mark unpaid" keeps that overage on draft invoices, which someone then has to finalize by hand. The package handles both, and "leave past due" |
+| After the last failed retry | [Billing, Revenue recovery, Retries](https://dashboard.stripe.com/revenue_recovery/retries) | Cancel the subscription. The customer can then go through Checkout again, after paying the open invoice: `createCheckoutSession` throws `UnpaidInvoiceError` until it is paid, voided or marked uncollectible. The overage of the month in which Stripe cancels is lost, see [Immediate cancellation](#immediate-cancellation). "Mark unpaid" keeps that overage on draft invoices, which someone then has to finalize by hand. The package handles both, and "leave past due" |
 | Limit customers to one subscription | [Settings, Checkout](https://dashboard.stripe.com/settings/checkout#subscriptions) | On. It is a second guard next to the package's own. Stripe sends such a customer to the login link of the *default* portal, so that link has to be active ([docs](https://docs.stripe.com/payments/checkout/limit-subscriptions)) |
 
 `gracePeriodDays` in the config decides when an overdue subject loses the plan. Keep it no longer than Stripe's retry schedule, since a canceled subscription ends the plan at once.
@@ -538,7 +567,7 @@ The table follows from the API calls the package makes. It has not been checked 
 - Subscriptions renew on the 1st of each month at 00:00 UTC (`anchorToMonthStart`, default true), so Stripe's billing period matches a calendar-month usage ledger. The package sets `subscription_data.billing_cycle_anchor_config` (day 1, 00:00 UTC) and Stripe computes the anchor when the subscription is created, including around short months. The first invoice is prorated.
 - `createCheckoutSession` throws `AlreadySubscribedError` when the subject has a subscription that is not canceled, and expires the subject's other open Checkout Sessions, so a subject has one open session at a time.
 - `ensureCustomer` creates the Stripe customer with only its subject metadata, then applies `name` and `email` with an update.
-- It throws `UnpaidInvoiceError` when the customer has an open subscription invoice with an amount due. `err.url` is Stripe's payment page for it. Void the invoice in Stripe to let the customer subscribe without paying it.
+- It throws `UnpaidInvoiceError` when the customer has an open subscription invoice with an amount due. `err.url` is Stripe's payment page for it. Voiding the invoice in Stripe, or marking it uncollectible, lifts the refusal, so the customer can then subscribe without paying it.
 - `completeCheckout` throws when the session belongs to another subject, and returns null while the session is still open.
 
 ## Plan changes
@@ -553,7 +582,7 @@ const { synced } = await billing.changePlan({ subjectId, plan: "team" });
 ```
 
 - Upgrades and downgrades both apply at once. The unused time on the old plan is credited and the rest of the period on the new plan is charged, both on the next invoice (`proration_behavior: create_prorations`). A customer who upgrades is therefore not charged on the spot.
-- Only the plan's item changes. The metered overage item and the renewal date stay as they are.
+- Only the price of the plan's item changes. Its quantity, the metered overage item and the renewal date stay as they are.
 - **Usage already recorded is not re-rated.** Overage enqueued before an upgrade is still billed, also when the new plan would have included it. After a downgrade, units used before it are not billed again, but every unit after it counts against the smaller allowance. The fee is prorated by time and the allowance is not, so an app should refuse a downgrade below what is already used, as step 7 does.
 - `prorationAmount` is before tax, in cents, and negative for a downgrade. Stripe prorates by the second, so the billed amount can differ from the preview by a few cents.
 - A refused change throws `PlanChangeError` and changes nothing. `err.reason` is `unknown_plan`, `current_plan`, `no_active_subscription` (`err.status` says what the subscription is, for example `past_due`), or `unsupported_subscription` (several active subscriptions, a second licensed item, a subscription schedule, or a price with another interval).
@@ -569,7 +598,7 @@ Stripe's Dashboard edits only the account's default portal configuration, so cha
 
 ## Price changes
 
-Create the new price with `transfer_lookup_key: true` and `metadata.plan_key` set to the plan. New checkouts use it at once; existing subscribers keep their price until you migrate them. The plan key in metadata keeps old prices recognisable. Then put the new amount in the bootstrap script. `bootstrapCatalog` never changes a price, and throws when the catalog and Stripe disagree.
+Create the new price with `transfer_lookup_key: true` and `metadata.plan_key` set to the plan. New checkouts use it at once; existing subscribers keep their price until you migrate them. The plan key in metadata keeps old prices recognisable. Then put the new amount in the bootstrap script. `bootstrapCatalog` never changes a price. It throws when the amount or currency in the catalog differs from the price in Stripe, and when a price does not renew monthly.
 
 ## Tax
 
@@ -657,7 +686,7 @@ A 200 from Stripe does not mean the event was billed. Stripe validates meter eve
 
 ## Repair
 
-`billing.reconcile()` re-fetches every stored customer's subscriptions with the list API and replaces the rows. `reconcile({ repairCustomers: true })` also restores missing `billing_customer` rows from the customers' `metadata.subject_id`. It counts subjects that have several tagged customers (`duplicateSubjects`) and picks the one with a live subscription, else the oldest. Run it on a schedule or whenever the tables look wrong.
+`billing.reconcile()` re-fetches every stored customer's subscriptions with the list API and replaces the rows. `reconcile({ repairCustomers: true })` also restores missing `billing_customer` rows from the customers' `metadata.subject_id`. It counts subjects that have several tagged customers (`duplicateSubjects`) and picks the one with a live subscription, else the oldest. When the stored customer has no live subscription, or was deleted in Stripe, and one other customer of the subject has one, the mapping moves there. Run it on a schedule or whenever the tables look wrong.
 
 ### Pruning `billing_webhook_event`
 

@@ -66,6 +66,8 @@ export async function enqueueUsage(ctx: BillingContext, record: UsageRecord): Pr
     throw new Error(`sourceId must be 1 to ${MAX_SOURCE_ID_LENGTH} characters`);
   }
   if (!PRINTABLE_ASCII.test(record.sourceId)) throw new Error("sourceId must be printable ASCII");
+  // A meter error report naming it would be read as an idempotency key, and so as another row.
+  if (record.sourceId.startsWith(IDEMPOTENCY_PREFIX)) throw new Error(`sourceId must not start with ${IDEMPOTENCY_PREFIX}`);
   assertNonNegativeInteger("value", record.value);
 
   const status = record.value === 0 ? "skipped" : "pending";

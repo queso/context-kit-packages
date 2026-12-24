@@ -248,7 +248,8 @@ jobs:
     # is set to "true" alongside the STRIPE_TEST_SECRET_KEY secret. Job-level `if`
     # cannot read secrets, hence the variable. Once enabled, REQUIRE_STRIPE_LIVE
     # makes a missing or invalid key fail the job instead of skipping the suite.
-    if: vars.STRIPE_LIVE_ENABLED == 'true'
+    # A Dependabot run gets no Actions secrets, so it could only fail.
+    if: vars.STRIPE_LIVE_ENABLED == 'true' && github.actor != 'dependabot[bot]'
     # The suite reuses fixed lookup keys in one sandbox; two runs at once could
     # both try to create the same price.
     concurrency:
