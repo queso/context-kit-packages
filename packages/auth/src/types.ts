@@ -48,8 +48,7 @@ export interface AuthConfig {
 
   /**
    * Turns public sign-up off. The server refuses `POST /api/auth/sign-up/email`
-   * with a 400, and a social sign-in only works for an account that already
-   * exists. Create users with `createUser()` or the `context-kit-auth
+   * with a 400, and a social sign-in never creates a user. Create users with `createUser()` or the `context-kit-auth
    * create-user` command.
    * @default false
    */

@@ -66,6 +66,7 @@ context-kit's Content Security Policy is `script-src 'self'`. Next.js puts inlin
 For `'unsafe-inline'`, change `scriptSrc` in `lib/security-headers.ts`:
 
 ```ts
+// Temporary, until https://github.com/queso/context-kit/issues/12 is fixed.
 const scriptSrc =
   env === "development"
     ? "script-src 'self' 'unsafe-inline' 'unsafe-eval'"

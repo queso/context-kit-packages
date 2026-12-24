@@ -122,8 +122,8 @@ async function packAndInstall() {
   check(true, `bun add ${files.map((file) => file.split("/").pop()).join(" ")}`);
 
   const listed = (await $`find node_modules -type d -name drizzle-orm -path ${"*node_modules/drizzle-orm"}`.cwd(app).text())
-    .trim()
-    .split("\n");
+    .split("\n")
+    .filter(Boolean);
   check(listed.length === 1, "one copy of drizzle-orm is installed", listed);
   for (const name of ["next", "react", "drizzle-orm", "better-auth", "typescript"]) {
     const { version } = JSON.parse(readFileSync(join(app, "node_modules", name, "package.json"), "utf8"));
@@ -330,7 +330,7 @@ async function checkBrowser() {
     const problems: string[] = [];
     page.on("pageerror", (error) => problems.push(error.message));
     page.on("console", (message) => {
-      if (message.type() === "error") problems.push(message.text());
+      if (message.type() === "error") problems.push(`${message.text()} ${message.location().url}`.trim());
     });
 
     // context-kit's app/loading.tsx starts streaming before the page runs, so this redirect
@@ -399,7 +399,7 @@ async function checkBrowser() {
     check(new URL(page.url()).pathname === "/sign-in", "signing out ends the session", page.url());
 
     // Chrome logs the 401 of the wrong password as a console error.
-    const unexpected = problems.filter((problem) => !/the server responded with a status of 401/.test(problem));
+    const unexpected = problems.filter((problem) => !/status of 401 .*\/api\/auth\/sign-in\/email$/.test(problem));
     check(unexpected.length === 0, "the whole run has no other console errors", unexpected);
   } catch (error) {
     const page = browser.contexts()[0]?.pages()[0];

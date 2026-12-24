@@ -246,7 +246,7 @@ export default function SignInButton() {
 For an app whose users you create yourself, pass `disableSignUp: true` to `createAuth`:
 
 - `POST /api/auth/sign-up/email` answers 400 with the code `EMAIL_PASSWORD_SIGN_UP_DISABLED`.
-- Signing in with a social provider works only for an account that already exists.
+- Signing in with a social provider works only for a user who already has that provider linked, or whose email is verified. A user you create with the command below has neither. They sign in with the password first, then link the provider with `authClient.linkSocial({ provider: "google" })`.
 - If you use `@context-kit/auth-ui`, also set `disableSignUp` on its `AuthProvider`, which removes the sign-up link and page.
 
 ### Creating users

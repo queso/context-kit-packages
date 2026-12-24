@@ -15,7 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- `disableSignUp` option for `createAuth()`. The server refuses email sign-up with a 400, and a social provider only signs in an account that already exists
+- `disableSignUp` option for `createAuth()`. The server refuses email sign-up with a 400, and a social sign-in never creates a user
 - `createUser()` and the `context-kit-auth create-user` command, which create a user with an email and password while sign-up is off
 - `requireSession()` and `requireUser()`, which redirect to the sign-in page when there is no session
 - `publicRoutes` option for `createAuthMiddleware()`, for webhook receivers and OAuth callbacks under a protected prefix

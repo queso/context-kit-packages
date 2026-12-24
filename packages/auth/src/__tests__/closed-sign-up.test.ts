@@ -52,6 +52,49 @@ describe("disableSignUp", () => {
     const open = createAuth(validConfig({ socialProviders })).options.socialProviders;
     expect(open).toEqual(socialProviders);
   });
+
+  test("a social sign-in works for an existing user and creates no new one", async () => {
+    const email = uniqueEmail();
+    const google = {
+      clientId: "id",
+      clientSecret: "secret",
+      verifyIdToken: async () => true,
+      getUserInfo: async () => ({
+        user: { name: "Op", email, emailVerified: true },
+        data: { sub: `google-${email}` } as never,
+      }),
+    };
+    const signIn = (auth: ReturnType<typeof createAuth>) =>
+      auth.handler(
+        new Request("http://localhost:3000/api/auth/sign-in/social", {
+          method: "POST",
+          headers: { "content-type": "application/json", origin: "http://localhost:3000" },
+          body: JSON.stringify({ provider: "google", idToken: { token: "token" } }),
+        })
+      );
+    const usersWithEmail = () => testDb.select().from(schema.user).where(eq(schema.user.email, email));
+    const closed = createAuth(validConfig({ disableSignUp: true, socialProviders: { google } }));
+
+    const refused = await signIn(closed);
+    expect(refused.status).toBe(401);
+    expect(refused.headers.get("set-cookie") ?? "").not.toContain("session_token");
+    expect(await usersWithEmail()).toEqual([]);
+
+    // The same request with sign-up open creates the user, so the refusal is the option's doing.
+    const open = createAuth(validConfig({ socialProviders: { google } }));
+    expect((await signIn(open)).status).toBe(200);
+    expect(await usersWithEmail()).toHaveLength(1);
+
+    const existing = await signIn(closed);
+    expect(existing.status).toBe(200);
+    expect(existing.headers.get("set-cookie")).toContain("session_token");
+
+    // Better Auth links a provider by itself only to a user whose email is verified, which
+    // createUser() does not claim. The README says to link it while signed in.
+    await testDb.delete(schema.user).where(eq(schema.user.email, email));
+    await createUser(closed, { email, password: PASSWORD });
+    expect((await signIn(closed)).status).toBe(401);
+  });
 });
 
 describe("createUser", () => {

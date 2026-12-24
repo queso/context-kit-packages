@@ -94,6 +94,11 @@ describe("UserButton sign-out", () => {
     expect(refresh).toHaveBeenCalledTimes(1);
   });
 
+  test("goes to afterSignOutUrl when it is set", async () => {
+    await clickSignOut({ afterSignOutUrl: "/goodbye" });
+    expect(push.mock.calls).toEqual([["/goodbye"]]);
+  });
+
   test("onSignOut replaces the redirect", async () => {
     const onSignOut = mock(() => {});
     await clickSignOut({ onSignOut });
