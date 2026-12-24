@@ -10,8 +10,8 @@ maintainer pushes a `<package>-v<version>` tag or starts the `Release` workflow 
 
 ## What "would merge" requires
 
-- Every check in `required_checks` concluded `success` on the PR head. All of them run on every PR.
-  `neutral` and `skipped` do not count as success.
+- Every check in `required_checks` concluded `success` on the PR head. All of them run on every PR
+  to main. `neutral` and `skipped` do not count as success.
 - At most 200 changed lines and 8 files.
 - Every file is in `allow_paths` and none is in `deny_paths`. `.github/**` and agent instruction
   files are always denied.
@@ -29,7 +29,9 @@ outside the PR. The PR then goes to a maintainer.
 
 How the check reads a diff: a test file is one under `__tests__/`, `test/` or `tests/`, or one named
 `*.test.*` or `*.spec.*`. An assertion line contains `expect`, `assert` or a matcher such as
-`.toBe`. The route rule matches single added and removed lines in every file of the PR.
+`.toBe`. The route rule matches single added and removed lines in every file of the PR. Neither rule
+sees a change inside a handler body or an expected value on a line of its own. No route handler is
+in `allow_paths`, and the allowed tests are only those of the allowed code.
 
 ```yaml
 max_changed_lines: 200  # small enough to read in one sitting
@@ -44,14 +46,16 @@ required_checks:
 allow_paths:
   - "packages/error-tracker/src/{console-patch,init,reporter,types}.ts"  # browser reporter
   - "packages/error-tracker/src/error-boundary.tsx"  # React error boundary
-  - "packages/error-tracker/src/__tests__/**"  # its tests
+  - "packages/error-tracker/src/__tests__/{console-patch,init,reporter,types}.test.ts"  # their tests
+  - "packages/error-tracker/src/__tests__/error-boundary.test.tsx"  # its test
   - "packages/auth-ui/src/components/{ui,icons}/**"  # buttons, inputs, dialogs and provider icons
-  - "packages/auth-ui/src/__tests__/**"  # its tests
+  - "packages/auth-ui/src/__tests__/{ui-primitives,social-icons}.test.tsx"  # their tests
   - "packages/{auth-ui,error-tracker}/{README,CHANGELOG}.md"  # package docs
   - "packages/error-tracker/docs/**"  # package docs
   - "docs/**"  # repo docs, except the release steps below
   - "README.md"  # root readme
 deny_paths:
+  - ".github/**"  # CI and release workflows; the check also denies these on its own
   - "packages/auth/**"  # authentication, sessions and user creation
   - "packages/billing/**"  # checkout, subscriptions, usage and Stripe webhooks
   - "packages/*/src/schema/**"  # tables that become migrations in every app that installs them
