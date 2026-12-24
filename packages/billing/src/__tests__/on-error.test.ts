@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import { UnknownSubjectError, UsageNotBilledError, SubjectMismatchError } from "../errors";
 import type { BillingErrorContext } from "../on-error";
-import { billingCustomer } from "../schema/postgres";
+import { billingCustomer, billingWebhookEvent } from "../schema/postgres";
 import { syncSubscription } from "../subscriptions";
 import { testConfig } from "../testing/config";
 import { FakeStripe } from "../testing/fake-stripe";
@@ -83,6 +83,39 @@ describe("onError in the webhook handler", () => {
   });
 });
 
+describe("onError gets whatever is stored as last_error of an event", () => {
+  const lastErrors = async () => (await ctx.db.select().from(billingWebhookEvent)).map((row) => row.lastError);
+
+  test("meter errors that match no usage row", async () => {
+    const notification = { id: "evt_thin", object: "v2.core.event", type: "v1.billing.meter.no_meter_found", livemode: false, created: NOW.toISOString() };
+    fake.v2Events.set("evt_thin", { ...notification, data: { reason: { error_count: 4, error_types: [{ code: "no_meter", error_count: 4, sample_errors: [] }] } } });
+    expect((await post(notification, ctx, METER_SECRET)).status).toBe(200);
+    expect(calls).toEqual([{ error: expect.any(UsageNotBilledError), context: { source: "webhook", eventId: "evt_thin", eventType: "v1.billing.meter.no_meter_found" } }]);
+    expect(await lastErrors()).toEqual([(calls[0]!.error as UsageNotBilledError).reason]);
+  });
+
+  test("a meter error report Stripe no longer has", async () => {
+    const notification = { id: "evt_gone", object: "v2.core.event", type: "v1.billing.meter.no_meter_found", livemode: false, created: NOW.toISOString() };
+    expect((await post(notification, ctx, METER_SECRET)).status).toBe(200);
+    expect(calls).toMatchObject([{ error: { statusCode: 404 }, context: { source: "webhook", eventId: "evt_gone" } }]);
+    expect(await lastErrors()).toEqual(["resource_missing"]);
+  });
+
+  test("a subscription Stripe no longer has", async () => {
+    const event = updated();
+    fake.subscriptions.delete("sub_1");
+    expect((await post(event)).status).toBe(200);
+    expect(calls).toMatchObject([{ error: { code: "resource_missing" }, context: { source: "webhook", eventId: event.id } }]);
+    expect(await lastErrors()).toEqual(["resource_missing"]);
+  });
+
+  test("an event without the id of its object", async () => {
+    expect((await post(stripeEvent("customer.subscription.updated", { object: "subscription" }))).status).toBe(200);
+    expect(calls).toHaveLength(1);
+    expect(await lastErrors()).toEqual(["missing_object_id"]);
+  });
+});
+
 describe("onError in the usage reporter", () => {
   const enqueue = (sourceId: string, occurredAt = NOW) => enqueueUsage(ctx, { sourceId, subjectId: "1", value: 3, occurredAt });
   beforeEach(() => syncSubscription(ctx, "sub_1"));
@@ -108,6 +141,26 @@ describe("onError in the usage reporter", () => {
     await reportPendingUsage(ctx);
     expect(calls.map(({ error, context }) => [(error as UsageNotBilledError).status, (context as { sourceId: string }).sourceId]).sort()).toEqual([["failed", "run_refused"], ["late", "run_late"]]);
     for (const { error } of calls) expect(error).toBeInstanceOf(UsageNotBilledError);
+  });
+
+  test("gets a database error, and the rows after it are still sent", async () => {
+    await enqueue("run_1");
+    await enqueue("run_2");
+    const { db } = ctx;
+    let failures = 1;
+    // Fails the first select after the row was claimed.
+    const flaky = new Proxy(db, {
+      get(target, key) {
+        if (key === "select" && fake.requests.length === before && claimed && failures-- > 0) return () => { throw new Error("connection lost"); };
+        if (key === "update") claimed = true;
+        const value = Reflect.get(target, key);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    let claimed = false;
+    const before = fake.requests.length;
+    expect(await reportPendingUsage({ ...ctx, db: flaky })).toMatchObject({ retry: 1, sent: 1 });
+    expect(calls).toEqual([{ error: expect.objectContaining({ message: "connection lost" }), context: { source: "usage", sourceId: "run_1", subjectId: "1" } }]);
   });
 
   test("is not called for a sent row", async () => {

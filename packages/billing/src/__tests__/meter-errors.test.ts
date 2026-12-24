@@ -198,7 +198,10 @@ describe("meter error events", () => {
     expect((await row(sourceId)).status).toBe("failed");
   });
 
-  test("a report about another app's events only is ignored, without a note", async () => {
+  const meter = (eventName: string) => fake.meters.set("mtr_1", { id: "mtr_1", object: "billing.meter", event_name: eventName });
+
+  test("a report about another app's meter is ignored, without a note", async () => {
+    meter("other_credits");
     await sendRuns("run_1");
     const res = await post(
       meterErrorEvent("v1.billing.meter.error_report_triggered", "evt_1", [
@@ -208,6 +211,33 @@ describe("meter error events", () => {
     expect(await res.json()).toEqual({ received: true, outcome: "ignored" });
     expect((await row("run_1")).status).toBe("sent");
     expect(await eventRow("evt_1")).toMatchObject({ processedAt: NOW, outcome: "ignored", lastError: null });
+  });
+
+  test("errors on this app's meter are counted even when every sample names another app", async () => {
+    meter(testConfig.overage.meterEventName);
+    await sendRuns("run_1");
+    const samples = [{ message: "x", request: { identifier: "other:run_1" } }];
+    const res = await post(meterErrorEvent("v1.billing.meter.error_report_triggered", "evt_1", [{ code: "archived_meter", count: 40, samples }]));
+    expect(await res.json()).toEqual({ received: true, outcome: "processed" });
+    expect((await eventRow("evt_1")).lastError).toBe("39 of 40 meter errors match no usage row (archived_meter: 39)");
+  });
+
+  test("a no_meter_found report, which covers the whole account, is ignored only when its samples cover every error", async () => {
+    const samples = [{ message: "x", request: { identifier: "other:run_1" } }];
+    const all = await post(meterErrorEvent("v1.billing.meter.no_meter_found", "evt_all", [{ code: "no_meter", samples }]));
+    expect(await all.json()).toEqual({ received: true, outcome: "ignored" });
+    expect((await eventRow("evt_all")).lastError).toBeNull();
+    const some = await post(meterErrorEvent("v1.billing.meter.no_meter_found", "evt_some", [{ code: "no_meter", count: 3, samples }]));
+    expect(await some.json()).toEqual({ received: true, outcome: "processed" });
+    expect((await eventRow("evt_some")).lastError).toBe("2 of 3 meter errors match no usage row (no_meter: 2)");
+  });
+
+  test("another app's samples next to this app's are not counted as unmatched", async () => {
+    await sendRuns("run_1");
+    const samples = ["test:run_1", "other:run_1"].map((identifier) => ({ message: "x", request: { identifier } }));
+    await post(meterErrorEvent("v1.billing.meter.no_meter_found", "evt_1", [{ code: "no_meter", samples }]));
+    expect((await row("run_1")).status).toBe("failed");
+    expect((await eventRow("evt_1")).lastError).toBeNull();
   });
 
   test("errors that match no row are counted on the stored event, since Stripe lists only samples", async () => {

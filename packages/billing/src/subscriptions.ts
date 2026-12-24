@@ -41,7 +41,8 @@ export function splitItems(
   const items = sub.items.data;
   // Prefer the configured lookup key. A single metered item with another key is
   // taken as a grandfathered overage price; with several, none is guessed.
-  const metered = items.filter((i) => i.price.recurring?.usage_type === "metered");
+  // An item of another app on the same subscription is never this app's overage.
+  const metered = items.filter((i) => i.price.recurring?.usage_type === "metered" && !otherApp(config, i.price.metadata));
   const overage =
     items.find((i) => i.price.lookup_key === config.overage.priceLookupKey) ?? (metered.length === 1 ? metered[0] : undefined);
   return { licensed: items.filter((i) => i !== overage && i.price.recurring?.usage_type !== "metered"), overage };
@@ -258,12 +259,12 @@ async function storedIds(ctx: BillingContext, ids: string[]): Promise<Set<string
 }
 
 /**
- * Whether an event about a subscription is another app's, from the metadata the
- * event carries. Saves the request to Stripe for the events of the other
- * products in the account. False when the event does not say: syncSubscription
- * then decides from the subscription itself.
+ * Whether a subscription is another app's, from its metadata on an event or an
+ * invoice. An invoice keeps the metadata of the time it was finalized, so a
+ * stored subscription counts as this app's whatever that says. False when there
+ * is no metadata at all.
  */
-export async function isOtherAppsEvent(ctx: BillingContext, subscriptionId: string, metadata: Stripe.Metadata | null | undefined): Promise<boolean> {
+export async function isOtherAppsSubscription(ctx: BillingContext, subscriptionId: string, metadata: Stripe.Metadata | null | undefined): Promise<boolean> {
   if (!metadata || isOurs(ctx.config, metadata)) return false;
   return !(await storedIds(ctx, [subscriptionId])).has(subscriptionId);
 }

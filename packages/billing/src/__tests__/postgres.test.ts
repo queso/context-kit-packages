@@ -303,6 +303,38 @@ describe.skipIf(!hasPostgres)("against a real Postgres server", () => {
     expect(fake.requests.filter((r) => r.method === "POST")).toHaveLength(1);
   });
 
+  test("a webhook that read the old plan before a plan change does not store it over the new one", async () => {
+    const db = await setup();
+    const fake = new FakeStripe();
+    fake.addPrice({ id: "price_pro", lookupKey: "test_pro_monthly" });
+    fake.addPrice({ id: "price_team", lookupKey: "test_team_monthly" });
+    fake.putCustomer("cus_1", { subject_id: "1" });
+    fake.putSubscription({ id: "sub_1", customer: "cus_1", status: "active", priceIds: ["price_pro"] });
+    await db.insert(schema.billingCustomer).values({ subjectId: "1", stripeCustomerId: "cus_1", livemode: false });
+    const plain: BillingContext = { db, stripe: fake.client(), config: testConfig };
+    await syncSubscription(plain, "sub_1");
+
+    // The webhook has read Pro and its answer is on the way.
+    const held = await heldClient(fake);
+    const webhook = syncSubscription({ ...plain, stripe: held.stripe }, "sub_1");
+    await held.firstRead;
+
+    // The plan change holds the row while Stripe applies it, and the webhook now wants to write.
+    fake.afterHandling = async (r) => {
+      if (r.method !== "POST") return;
+      held.release();
+      await waitForLockWaiter(db);
+    };
+    expect(await changePlan(plain, { subjectId: "1", plan: "team", unitsUsed: 0 })).toMatchObject({ toPlan: "team", synced: true });
+    expect(await webhook).toMatchObject({ outcome: "synced" });
+
+    const [row] = await db.select().from(schema.billingSubscription);
+    expect(row).toMatchObject({ planKey: "team" });
+    expect((row!.planHistory as { plan: string }[]).map((entry) => entry.plan)).toEqual(["pro", "team"]);
+    // It asked Stripe again instead of storing its old answer.
+    expect(held.reads()).toBeGreaterThan(1);
+  });
+
   // INSERT ... ON CONFLICT DO NOTHING waits for a conflicting uncommitted
   // insert, so the follow-up SELECT sees a committed row and never reports a
   // false "conflict".

@@ -208,6 +208,41 @@ describe("a customer that also has another app's objects", () => {
     await expect(checkout()).rejects.toMatchObject({ name: "UnpaidInvoiceError", amountDue: 500 });
   });
 
+  test("an open invoice from before its subscription was tagged still has to be paid first", async () => {
+    // Made by hand in the Dashboard and tagged later. The invoice keeps the metadata of the time it was finalized.
+    put("sub_hand", "cus_1", null, { metadata: { note: "by hand" }, openInvoicesFinalizedAt: [NOW.getTime() / 1000] });
+    for (const invoice of fake.invoices.values()) invoice.amount_remaining = 500;
+    Object.assign(fake.subscriptions.get("sub_hand")!, { metadata: { subject_id: "1", context_kit_billing: "test" } });
+    expect(await syncSubscription(ctx, "sub_hand")).toMatchObject({ outcome: "synced" });
+    Object.assign(fake.subscriptions.get("sub_hand")!, { status: "canceled" });
+    await syncSubscription(ctx, "sub_hand");
+    await expect(checkout()).rejects.toMatchObject({ name: "UnpaidInvoiceError" });
+  });
+
+  test("a stored subscription that lost its tag is still seen by reconcile, plan changes and Checkout", async () => {
+    put("sub_1", "cus_1", "test");
+    await syncSubscription(ctx, "sub_1");
+    Object.assign(fake.subscriptions.get("sub_1")!, { metadata: {} });
+    expect(await changePlan(ctx, { subjectId: "1", plan: "team", unitsUsed: 0 })).toMatchObject({ toPlan: "team" });
+    Object.assign(fake.subscriptions.get("sub_1")!, { status: "canceled" });
+    expect(await reconcile(ctx)).toMatchObject({ subscriptions: 1 });
+    expect((await subscriptions())[0]).toMatchObject({ status: "canceled", planKey: "team" });
+    // Reactivated by a support action, say, and the row does not know it yet.
+    Object.assign(fake.subscriptions.get("sub_1")!, { status: "active" });
+    await expect(checkout()).rejects.toMatchObject({ name: "AlreadySubscribedError" });
+  });
+
+  test("another app's metered item on the subscription is not the overage item", async () => {
+    fake.addPrice({ id: "price_old", lookupKey: null, usageType: "metered" });
+    const theirs = priceOf("other_overage");
+    put("sub_1", "cus_1", "test", { priceIds: [priceOf("test_pro_monthly"), theirs] });
+    await syncSubscription(ctx, "sub_1");
+    expect((await subscriptions())[0]!.overagePriceId).toBeNull();
+    put("sub_1", "cus_1", "test", { priceIds: [priceOf("test_pro_monthly"), "price_old", theirs] });
+    await syncSubscription(ctx, "sub_1");
+    expect((await subscriptions())[0]!.overagePriceId).toBe("price_old");
+  });
+
   test("a plan change does not count or change the other app's subscription", async () => {
     put("sub_theirs", "cus_1", "other");
     await expect(changePlan(ctx, { subjectId: "1", plan: "team", unitsUsed: 0 })).rejects.toMatchObject({ reason: "no_active_subscription" });

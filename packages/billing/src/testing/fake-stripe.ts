@@ -124,8 +124,8 @@ export class FakeStripe {
   /** Written to the metadata of what `put*` and `addCatalog` make, as the package does. Use your config's `app`. */
   readonly app: string;
   private readonly previewLines = new Map<string, Json[]>();
-  /** Stripe's clock, in unix seconds. Prorations are computed at this time. */
-  now = 1_768_435_200; // 2026-01-15T00:00:00Z
+  /** Stripe's clock, in unix seconds. Prorations are computed at this time. Set it when your periods are fixed dates. */
+  now = Math.floor(Date.now() / 1000);
   private readonly idempotent = new Map<string, { status: number; body: Json }>();
   private readonly failures: {
     match: (r: RecordedRequest) => boolean;
@@ -688,6 +688,10 @@ export class FakeStripe {
     }
     if (method === "GET" && path === "/v1/billing/meters") {
       return [200, paginate([...this.meters.values()], params, path)];
+    }
+    if (method === "GET" && (m = path.match(/^\/v1\/billing\/meters\/([^/]+)$/))) {
+      const meter = this.meters.get(m[1]!);
+      return meter ? [200, meter] : notFound("billing.meter", m[1]!);
     }
     if (method === "POST" && path === "/v1/billing/meters") {
       const meter = clone(meterFixture) as Json;

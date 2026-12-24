@@ -593,7 +593,7 @@ Run it with `bun test` and a database that has your migrations. Bun keeps a modu
 
 | Export | What it does |
 |--------|--------------|
-| `FakeStripe` | `client()` for `createBilling`, `addCatalog(config)`, `putCustomer`, `putSubscription`, `completeCheckoutSession`, `failNext` to make a request fail, and `requests` with everything that was sent |
+| `FakeStripe` | `client()` for `createBilling`, `addCatalog(config)`, `putCustomer`, `putSubscription`, `completeCheckoutSession`, `failNext` to make a request fail, `requests` with everything that was sent, and `now`, the clock for prorations. It starts at the current time, so set it when your periods are fixed dates |
 | `stripeEvent(type, object)` | a snapshot event about an object |
 | `signedWebhookRequest(event, { secret })` | the signed `Request` for your webhook route |
 | `testConfig`, `noFreePlanConfig` | small valid configs, with and without a free plan |
@@ -681,7 +681,7 @@ Several apps can use one account, with this package or without it. Stripe sends 
 
 - **Webhooks.** An event about an object without this app's value is answered 200, stored with `outcome = 'ignored'` in `billing_webhook_event`, and never retried. Nothing is asked of Stripe when the event itself carries the metadata. An object with this app's value whose subject is not known yet still answers 500, so Stripe retries it.
 - **`reconcile`, Checkout and plan changes** skip the subscriptions, customers and open sessions of other apps.
-- **Usage.** The identifier of a meter event starts with the app, because Stripe refuses a repeated identifier within an account and two apps can both have a run 42. Reports about other apps' meter events are ignored.
+- **Usage.** The identifier of a meter event starts with the app, because Stripe refuses a repeated identifier within an account and two apps can both have a run 42. A report about another app's meter is ignored. A `no_meter_found` report covers the whole account and lists only samples, so its other errors are counted as possibly this app's.
 - **The catalog.** Lookup keys and the meter event name have to be different for each app, so start them with a prefix of the app's own. `bootstrapCatalog` and Checkout throw `CatalogError` instead of using a price, product or meter of another app. A price without the metadata, such as one made by hand, is accepted.
 
 Two things to know:
@@ -788,7 +788,7 @@ onError: (error, context) => logger.error({ err: error, ...context }, "billing")
 
 | From | Called for |
 |------|------------|
-| The webhook handler | every event answered with 500: an error from Stripe or the database, `UnknownSubjectError`, or an event of the other mode. Also `SubjectMismatchError`, which is answered 200 because a retry cannot fix it |
+| The webhook handler | every event answered with 500: an error from Stripe or the database, `UnknownSubjectError`, or an event of the other mode. Also `SubjectMismatchError`, and every other event stored with a `last_error`: these are answered 200 because a retry cannot fix them. They are an object Stripe no longer has, and meter errors that match no usage row |
 | The usage job | a row that could not be sent (Stripe's error), and `UsageNotBilledError` for one that ended as `failed`, `late` or `needs_review`, with `error.status` and `error.reason`. The handler calls it too, for rows Stripe reports as invalid later |
 
 It is not called for a request with a bad signature, since anyone can send one. It is not waited for, and an error it throws is dropped, so it cannot change a response. On a platform that stops the process after the response, use a logger that writes at once.
@@ -848,7 +848,7 @@ To cancel at once and still bill the usage, choose the option to invoice now in 
 A 200 from Stripe does not mean the event was billed. Stripe validates meter events afterwards and reports the invalid ones in two events, `v1.billing.meter.error_report_triggered` and `v1.billing.meter.no_meter_found`. The webhook handler marks the rows they name `failed`, with Stripe's code and message in `last_error`.
 
 - Stripe has these two only as thin events, so they need a second webhook destination with its own signing secret (`meterErrorWebhookSecret`). `billing.webhookHandler` takes both destinations, so the app has one route file. It tells the two kinds of event apart by their body and accepts each only with the secret of its own destination.
-- An error report lists sample errors, so it may not name every row. Errors that match no row are counted in `last_error` of the stored event in `billing_webhook_event`.
+- An error report lists sample errors, so it may not name every row. Errors that match no row are counted in `last_error` of the stored event in `billing_webhook_event`, and `onError` gets that count.
 - A `failed` row is usage that was not billed, and the package never resends it. Alert on both. To bill it after the cause is fixed, enqueue it again under a new source id (for example `<run id>:2`) with the same `occurredAt`, while the invoice of that period is still open.
 
 ## Repair

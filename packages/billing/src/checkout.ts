@@ -5,7 +5,7 @@ import { BillingError, CatalogError, CheckoutSessionMismatchError } from "./erro
 import { isOurs, otherApp, tag } from "./ownership.js";
 import { ensureCustomer, assertSubjectId, type CustomerDetails } from "./customers.js";
 import { billingCustomer, billingSubscription } from "./schema/postgres.js";
-import { listSubscriptions, syncSubscription, type SyncResult } from "./subscriptions.js";
+import { isOtherAppsSubscription, listSubscriptions, syncSubscription, type SyncResult } from "./subscriptions.js";
 import { billingLock } from "./locks.js";
 import type { BillingContext, BillingDb } from "./types.js";
 
@@ -193,8 +193,9 @@ export async function createCheckoutSession(
     // A new subscription must not be a way around the last one's unpaid invoice.
     for await (const invoice of ctx.stripe.invoices.list({ customer, status: "open", limit: 100 })) {
       const details = invoice.parent?.subscription_details;
-      // Without metadata the invoice does not say whose it is, so it counts.
-      if (invoice.amount_remaining > 0 && details && (!details.metadata || isOurs(ctx.config, details.metadata))) {
+      if (invoice.amount_remaining <= 0 || !details) continue;
+      const subscriptionId = typeof details.subscription === "string" ? details.subscription : details.subscription.id;
+      if (!(await isOtherAppsSubscription({ ...ctx, db: tx }, subscriptionId, details.metadata))) {
         throw new UnpaidInvoiceError(input.subjectId, invoice.id!, invoice.amount_remaining, invoice.currency, invoice.hosted_invoice_url ?? null);
       }
     }

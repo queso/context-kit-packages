@@ -1,13 +1,13 @@
 import { eq, sql } from "drizzle-orm";
 import type Stripe from "stripe";
 import { recordSessionCustomer } from "./checkout.js";
-import { applyMeterErrors, isMeterErrorNotification } from "./meter-errors.js";
+import { applyMeterErrors, isMeterErrorNotification, namesOwnEvent } from "./meter-errors.js";
 import { BillingConfigError, BillingError, SubjectMismatchError, UnknownSubjectError, UsageNotBilledError } from "./errors.js";
 import { notify } from "./on-error.js";
 import { isOurs } from "./ownership.js";
 import { billingWebhookEvent } from "./schema/postgres.js";
 import { redact } from "./redact.js";
-import { isOtherAppsEvent, syncSubscription, type SyncResult } from "./subscriptions.js";
+import { isOtherAppsSubscription, syncSubscription, type SyncResult } from "./subscriptions.js";
 import type { BillingContext } from "./types.js";
 
 export interface WebhookHandlerOptions {
@@ -58,7 +58,7 @@ function objectId(event: Stripe.Event): string | null {
 
 /** Syncs the subscription an event is about, unless the event says it is another app's. */
 async function syncFromEvent(ctx: BillingContext, subscriptionId: string, metadata: Stripe.Metadata | null | undefined): Promise<SyncResult> {
-  if (await isOtherAppsEvent(ctx, subscriptionId, metadata)) return { outcome: "other_app", subscriptionId };
+  if (await isOtherAppsSubscription(ctx, subscriptionId, metadata)) return { outcome: "other_app", subscriptionId };
   return syncSubscription(ctx, subscriptionId);
 }
 
@@ -148,10 +148,12 @@ async function recordFailure(ctx: BillingContext, eventId: string, err: unknown)
 export async function processEvent(ctx: BillingContext, event: Stripe.Event): Promise<EventOutcome> {
   if (await recordDelivery(ctx, { id: event.id, type: event.type, objectId: objectId(event) })) return "duplicate";
 
+  const about = { source: "webhook", eventId: event.id, eventType: event.type } as const;
   const recognized = SUBSCRIPTION_EVENTS.has(event.type) || CHECKOUT_EVENTS.has(event.type) || INVOICE_EVENTS.has(event.type);
   if (recognized && !objectId(event)) {
     // A retry cannot add the missing id, so mark it processed and record why.
     await markProcessed(ctx, event.id, "ignored", "missing_object_id");
+    notify(ctx, new BillingError("the event does not name its object"), about);
     return "ignored";
   }
 
@@ -163,6 +165,7 @@ export async function processEvent(ctx: BillingContext, event: Stripe.Event): Pr
       // The object is gone (a deleted test clock takes its customers and
       // subscriptions with it). Retrying cannot succeed, so record and acknowledge.
       await markProcessed(ctx, event.id, "ignored", "resource_missing");
+      notify(ctx, err, about);
       return "ignored";
     }
     await recordFailure(ctx, event.id, err);
@@ -202,9 +205,19 @@ export async function processEventNotification(
     return "ignored";
   }
 
+  const about = { source: "webhook", eventId: id, eventType: type } as const;
   try {
     const event = await notification.fetchEvent();
-    const { ours, failed } = await ctx.db.transaction(async (tx) => {
+    // Another app's meter is no concern of this app. Checked first, because its
+    // errors beyond the samples would count as this app's.
+    if (related && !namesOwnEvent(ctx.config.app, event.data)) {
+      const meter = await ctx.stripe.billing.meters.retrieve(related);
+      if (meter.event_name !== ctx.config.overage.meterEventName) {
+        await markProcessed(ctx, id, "ignored", null);
+        return "ignored";
+      }
+    }
+    const { ours, note, failed } = await ctx.db.transaction(async (tx) => {
       const applied = await applyMeterErrors(tx, ctx.config.app, event.data);
       await markProcessed({ ...ctx, db: tx }, id, applied.ours ? "processed" : "ignored", applied.note);
       return applied;
@@ -212,11 +225,13 @@ export async function processEventNotification(
     for (const { sourceId, subjectId, reason } of failed) {
       notify(ctx, new UsageNotBilledError("failed", reason), { source: "usage", sourceId, subjectId });
     }
+    if (note) notify(ctx, new UsageNotBilledError("failed", note), about);
     return ours ? "processed" : "ignored";
   } catch (err) {
     if ((err as { statusCode?: number }).statusCode === 404) {
       // Stripe keeps events for 30 days. Retrying cannot bring this one back.
       await markProcessed(ctx, id, "ignored", "resource_missing");
+      notify(ctx, err, about);
       return "ignored";
     }
     await recordFailure(ctx, id, err);

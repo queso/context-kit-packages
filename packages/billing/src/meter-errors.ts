@@ -36,6 +36,13 @@ function sampleIdentifier(request: unknown): string | null {
   return named === undefined ? null : (identifierFromIdempotencyKey(named) ?? named);
 }
 
+/** Whether a sample in the report is about a meter event of this app. */
+export function namesOwnEvent(app: string, data: MeterErrorData): boolean {
+  return data.reason.error_types.some((type) =>
+    type.sample_errors.some((sample) => isOwnIdentifier(app, sampleIdentifier(sample.request) ?? ""))
+  );
+}
+
 /** A usage row an error report turned into a failure. */
 export interface FailedUsage {
   sourceId: string;
@@ -53,6 +60,7 @@ export interface FailedUsage {
  *
  * Every app that shares the Stripe account gets the same reports, so samples of
  * another app's events are left out. `ours` is false when nothing else is left.
+ * A report about another app's meter should not get here: see `namesOwnEvent`.
  * `note` counts the errors that match no row: Stripe names only samples of each.
  */
 export async function applyMeterErrors(
@@ -73,7 +81,8 @@ export async function applyMeterErrors(
       if (isOwnIdentifier(app, identifier)) messages.set(identifier, sample.error_message);
       else othersSamples++;
     }
-    if (othersSamples > 0 && othersSamples === type.sample_errors.length) continue;
+    // Stripe lists only samples, so errors beyond them may still be this app's.
+    if (othersSamples > 0 && othersSamples >= type.error_count) continue;
     ours = true;
     const attempted =
       messages.size === 0
