@@ -121,7 +121,7 @@ export async function bootstrapCatalog(
   const amounts = [...paid.map(([planKey, p]) => [p.priceLookupKey!, catalog.plans[planKey]!.unitAmount] as const), [config.overage.priceLookupKey, catalog.overage.unitAmount] as const];
   for (const [lookupKey, unitAmount] of amounts) {
     const price = byPrice.get(lookupKey);
-    if (price && (price.unit_amount !== unitAmount || price.currency !== catalog.currency)) {
+    if (price && (price.unit_amount !== unitAmount || price.currency !== catalog.currency.toLowerCase())) {
       throw new Error(
         `Price ${price.id} (${lookupKey}) is ${price.unit_amount} ${price.currency} in Stripe, but the catalog says ${unitAmount} ${catalog.currency}. ` +
           "Create the new price in Stripe with transfer_lookup_key, or correct the catalog"

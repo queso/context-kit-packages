@@ -22,7 +22,7 @@ export class ReconcileError extends Error {
     readonly summary: ReconcileSummary
   ) {
     const first = failures.slice(0, 5).map((f) => `${f.customerId}: ${redact(f.error instanceof Error ? f.error.message : String(f.error))}`);
-    super(`${failures.length} of ${summary.customers} customers could not be synced. ${first.join("; ")}`);
+    super(`${failures.length} customer failure(s) in reconcile. ${first.join("; ")}`);
     this.name = "ReconcileError";
   }
 }
@@ -92,6 +92,7 @@ export async function reconcile(
   const summary: ReconcileSummary = { customers: 0, subscriptions: 0, unknownSubject: 0, repairedCustomers: 0, duplicateSubjects: 0 };
 
   const extraCustomerIds = new Set<string>();
+  const failures: { customerId: string; error: unknown }[] = [];
 
   if (options.repairCustomers) {
     const mapped = new Map(
@@ -107,44 +108,48 @@ export async function reconcile(
       bySubject.set(subjectId, [...(bySubject.get(subjectId) ?? []), customer]);
     }
     for (const [subjectId, candidates] of bySubject) {
-      if (candidates.length > 1) summary.duplicateSubjects++;
-      const mappedId = mapped.get(subjectId);
-      if (!mappedId) {
-        const customer = await chooseCustomer(ctx, candidates);
-        const inserted = await ctx.db
-          .insert(billingCustomer)
-          .values({ subjectId, stripeCustomerId: customer.id, livemode: customer.livemode })
-          .onConflictDoNothing()
-          .returning({ id: billingCustomer.subjectId });
-        summary.repairedCustomers += inserted.length;
+      try {
+        if (candidates.length > 1) summary.duplicateSubjects++;
+        const mappedId = mapped.get(subjectId);
+        if (!mappedId) {
+          const customer = await chooseCustomer(ctx, candidates);
+          const inserted = await ctx.db
+            .insert(billingCustomer)
+            .values({ subjectId, stripeCustomerId: customer.id, livemode: customer.livemode })
+            .onConflictDoNothing()
+            .returning({ id: billingCustomer.subjectId });
+          summary.repairedCustomers += inserted.length;
+          for (const c of candidates) extraCustomerIds.add(c.id);
+          continue;
+        }
+        const others = candidates.filter((c) => c.id !== mappedId);
+        if (others.length === 0) continue;
+        for (const c of others) extraCustomerIds.add(c.id);
+        if (await hasLiveSubscription(ctx, mappedId)) continue;
+        const live: Stripe.Customer[] = [];
+        for (const c of others) if (await hasLiveSubscription(ctx, c.id)) live.push(c);
+        if (live.length === 1) {
+          // The old customer keeps being synced so its canceled subscriptions are not left stale.
+          extraCustomerIds.add(mappedId);
+          // Under the lock ensureCustomer takes, and only if the mapping still points
+          // at the customer this decision was based on.
+          await ctx.db.transaction(async (tx) => {
+            await billingLock(tx, "customer:" + subjectId);
+            await tx
+              .update(billingCustomer)
+              .set({ stripeCustomerId: live[0]!.id, livemode: live[0]!.livemode })
+              .where(and(eq(billingCustomer.subjectId, subjectId), eq(billingCustomer.stripeCustomerId, mappedId)));
+          });
+        }
+      } catch (error) {
         for (const c of candidates) extraCustomerIds.add(c.id);
-        continue;
-      }
-      const others = candidates.filter((c) => c.id !== mappedId);
-      if (others.length === 0) continue;
-      for (const c of others) extraCustomerIds.add(c.id);
-      if (await hasLiveSubscription(ctx, mappedId)) continue;
-      const live: Stripe.Customer[] = [];
-      for (const c of others) if (await hasLiveSubscription(ctx, c.id)) live.push(c);
-      if (live.length === 1) {
-        // The old customer keeps being synced so its canceled subscriptions are not left stale.
-        extraCustomerIds.add(mappedId);
-        // Under the lock ensureCustomer takes, and only if the mapping still points
-        // at the customer this decision was based on.
-        await ctx.db.transaction(async (tx) => {
-          await billingLock(tx, "customer:" + subjectId);
-          await tx
-            .update(billingCustomer)
-            .set({ stripeCustomerId: live[0]!.id, livemode: live[0]!.livemode })
-            .where(and(eq(billingCustomer.subjectId, subjectId), eq(billingCustomer.stripeCustomerId, mappedId)));
-        });
+        failures.push({ customerId: candidates[0]!.id, error });
       }
     }
   }
 
   const customers = await ctx.db.select({ id: billingCustomer.stripeCustomerId }).from(billingCustomer);
   const ids = new Set([...customers.map((c) => c.id), ...extraCustomerIds]);
-  const failures: { customerId: string; error: unknown }[] = [];
   for (const id of ids) {
     summary.customers++;
     try {

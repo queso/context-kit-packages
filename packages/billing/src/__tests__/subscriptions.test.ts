@@ -346,6 +346,14 @@ describe("syncSubscription: attribution, plan item and end", () => {
     ]);
   });
 
+  test("a canceled subscription does not claim the mapping, so the customer with the live one can", async () => {
+    fake.putSubscription({ id: "sub_old", customer: "cus_old", status: "canceled", priceIds: ["price_pro"], metadata: { subject_id: "1" } });
+    fake.putSubscription({ id: "sub_new", customer: "cus_new", status: "active", priceIds: ["price_pro"], metadata: { subject_id: "1" } });
+    await syncSubscription(ctx, "sub_old");
+    await syncSubscription(ctx, "sub_new");
+    expect((await ctx.db.select().from(billingCustomer)).map((c) => c.stripeCustomerId)).toEqual(["cus_new"]);
+  });
+
   test("it does not move a subject that is mapped to another customer", async () => {
     await ctx.db.insert(billingCustomer).values({ subjectId: "1", stripeCustomerId: "cus_first", livemode: false });
     fake.putSubscription({ id: "sub_1", customer: "cus_1", status: "active", priceIds: ["price_pro"], metadata: { subject_id: "1" } });

@@ -4,11 +4,13 @@ import { db } from "@/db"
 import { usageRecords } from "@/db/schema"
 import { getBilling } from "@/lib/billing"
 
+const month = (date: Date) => Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1)
+
 /** Credits an account has used in the UTC calendar month of `at`, leaving out one run if given. */
 export async function creditsUsed(accountId: number, at: Date, exceptRunId = "", tx: Pick<typeof db, "select"> = db) {
-  const monthStart = new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), 1))
+  const monthStart = new Date(month(at))
   const monthEnd = new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth() + 1, 1))
-  const [month] = await tx
+  const [total] = await tx
     .select({ credits: sum(usageRecords.credits) })
     .from(usageRecords)
     .where(
@@ -19,7 +21,7 @@ export async function creditsUsed(accountId: number, at: Date, exceptRunId = "",
         ne(usageRecords.runId, exceptRunId)
       )
     )
-  return Number(month?.credits ?? 0)
+  return Number(total?.credits ?? 0)
 }
 
 /** `admitted` is the entitlement from when the run was let in. Store it with the run. */
@@ -31,8 +33,9 @@ export async function recordUsage(
   const subjectId = String(run.accountId)
   // Before the transaction, so it does not need a second connection while holding one.
   const current = await billing.getEntitlement(subjectId)
-  // The plan can end while a run is working. The run is still billed under the plan that let it in.
-  const { paid, includedUnits } = current.paid ? current : admitted
+  // The plan that let the run in applies when that plan has ended since, or when the run belongs to an earlier month.
+  const thisMonth = month(run.receivedAt) === month(new Date())
+  const { paid, includedUnits } = current.paid && thisMonth ? current : admitted
 
   await db.transaction(async (tx) => {
     // One run at a time per account, so two concurrent runs cannot read the same total.

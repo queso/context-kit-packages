@@ -128,9 +128,11 @@ async function storeSubscription(
   const { subjectId } = resolved;
 
   // Usage reporting and plan changes look the customer up by subject, so a
-  // subject known only from metadata is mapped here. An existing mapping stands.
+  // subject known only from metadata is mapped here. An existing mapping stands,
+  // and an ended subscription does not claim one: the subject may have moved on
+  // to another customer.
   const customerId = idOf(sub.customer);
-  if (customerId) {
+  if (customerId && sub.status !== "canceled" && sub.status !== "incomplete_expired") {
     await ctx.db.insert(billingCustomer).values({ subjectId, stripeCustomerId: customerId, livemode: sub.livemode }).onConflictDoNothing();
   }
 

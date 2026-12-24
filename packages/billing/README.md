@@ -247,7 +247,9 @@ export async function changePlan(formData: FormData) {
 }
 ```
 
-`changePlan` refuses a downgrade once the account has used more than the smaller plan includes. Without that check, a customer can move to the largest plan for an hour, use its whole allowance, and move back for a few cents. The package itself allows every downgrade, because only the app knows the usage.
+`changePlan` refuses a downgrade once the account has used more this month than the smaller plan includes. Without that check, a customer can move to the largest plan for an hour, use its whole allowance, and move back for a few cents. The package itself allows every downgrade, because only the app knows the usage.
+
+**The check does not cover the turn of the month.** A customer can still upgrade or subscribe on the last day, pay for one day, use the whole month's allowance, and move down on the 1st, when usage starts at zero again. The price is prorated by time and the allowance is not. Decide whether to accept this before launch. To close it, give an account only the days' share of `includedUnits` in the month it subscribes or upgrades, both in the check before new work (step 9) and in `recordUsage` (step 10).
 
 `requireAccountAdmin` is your own function. It returns the account, or stops the request when the visitor is not signed in or is not an admin of it.
 
@@ -395,11 +397,13 @@ import { db } from "@/db"
 import { usageRecords } from "@/db/schema"
 import { getBilling } from "@/lib/billing"
 
+const month = (date: Date) => Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1)
+
 /** Credits an account has used in the UTC calendar month of `at`, leaving out one run if given. */
 export async function creditsUsed(accountId: number, at: Date, exceptRunId = "", tx: Pick<typeof db, "select"> = db) {
-  const monthStart = new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), 1))
+  const monthStart = new Date(month(at))
   const monthEnd = new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth() + 1, 1))
-  const [month] = await tx
+  const [total] = await tx
     .select({ credits: sum(usageRecords.credits) })
     .from(usageRecords)
     .where(
@@ -410,7 +414,7 @@ export async function creditsUsed(accountId: number, at: Date, exceptRunId = "",
         ne(usageRecords.runId, exceptRunId)
       )
     )
-  return Number(month?.credits ?? 0)
+  return Number(total?.credits ?? 0)
 }
 
 /** `admitted` is the entitlement from when the run was let in. Store it with the run. */
@@ -422,8 +426,9 @@ export async function recordUsage(
   const subjectId = String(run.accountId)
   // Before the transaction, so it does not need a second connection while holding one.
   const current = await billing.getEntitlement(subjectId)
-  // The plan can end while a run is working. The run is still billed under the plan that let it in.
-  const { paid, includedUnits } = current.paid ? current : admitted
+  // The plan that let the run in applies when that plan has ended since, or when the run belongs to an earlier month.
+  const thisMonth = month(run.receivedAt) === month(new Date())
+  const { paid, includedUnits } = current.paid && thisMonth ? current : admitted
 
   await db.transaction(async (tx) => {
     // One run at a time per account, so two concurrent runs cannot read the same total.
@@ -442,7 +447,6 @@ export async function recordUsage(
 - The month is the UTC calendar month, which is Stripe's billing period for subscriptions this package creates.
 - Credits paid for by a trial or launch grant are not part of the plan's allowance. Leave them out of both `usedBefore` and `units`.
 - `sourceId` must be unique across all subjects, printable ASCII, and at most 100 characters. An id that a customer can choose needs the subject in front of it.
-- The first month is prorated in price but not in allowance: a customer who subscribes on the 31st pays for one day and gets the whole month's credits. To change that, lower `includedUnits` for the month of `currentPeriodStart` in your own code, both here and in step 9.
 
 Then send what is enqueued. Call this route every minute from your scheduler (Vercel Cron, a Kubernetes CronJob, or any other that can send a header) with `Authorization: Bearer <CRON_SECRET>`:
 
@@ -534,7 +538,7 @@ The table follows from the API calls the package makes. It has not been checked 
 - Subscriptions renew on the 1st of each month at 00:00 UTC (`anchorToMonthStart`, default true), so Stripe's billing period matches a calendar-month usage ledger. The package sets `subscription_data.billing_cycle_anchor_config` (day 1, 00:00 UTC) and Stripe computes the anchor when the subscription is created, including around short months. The first invoice is prorated.
 - `createCheckoutSession` throws `AlreadySubscribedError` when the subject has a subscription that is not canceled, and expires the subject's other open Checkout Sessions, so a subject has one open session at a time.
 - `ensureCustomer` creates the Stripe customer with only its subject metadata, then applies `name` and `email` with an update.
-- It throws `UnpaidInvoiceError` when the customer has an open invoice with an amount due. `err.url` is Stripe's payment page for it. Void the invoice in Stripe to let the customer subscribe without paying it.
+- It throws `UnpaidInvoiceError` when the customer has an open subscription invoice with an amount due. `err.url` is Stripe's payment page for it. Void the invoice in Stripe to let the customer subscribe without paying it.
 - `completeCheckout` throws when the session belongs to another subject, and returns null while the session is still open.
 
 ## Plan changes
@@ -630,7 +634,9 @@ With Cache Components on, do not wrap `getEntitlement` in `"use cache"` without 
 
 When a subscription is canceled at once, in the Dashboard or by Stripe after the last failed retry, Stripe discards the metered usage of the current period unless the cancellation asks for a final invoice. Cancellation at the end of the period, which is what the portal offers, bills it normally.
 
-Rows not sent yet are marked `failed` with `canceled_without_final_invoice`. Rows sent before the cancellation stay `sent`, although Stripe did not bill them. This lists them:
+It also stops open and draft invoices from being collected by themselves. If the cancellation comes within the finalization grace period, the draft invoice of the previous month has to be finalized by hand.
+
+Rows not sent yet are marked `failed`: with `canceled_without_final_invoice` for the period cut short, and with `canceled_before_invoice_finalized` for the previous month. Rows sent before the cancellation stay `sent`, although Stripe did not bill them. This lists them:
 
 ```sql
 select r.source_id, r.subject_id, r.value

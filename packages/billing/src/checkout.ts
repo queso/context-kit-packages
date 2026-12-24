@@ -18,7 +18,7 @@ export class AlreadySubscribedError extends Error {
 }
 
 /**
- * The subject's customer has an open invoice, for example from a subscription
+ * The subject's customer has an open subscription invoice, for example from one
  * that Stripe canceled after failed payments. Send the customer to `url` to pay
  * it. Voiding the invoice in Stripe lifts the refusal.
  */
@@ -183,7 +183,7 @@ export async function createCheckoutSession(
     await refuseSubscribed();
     // A new subscription must not be a way around the last one's unpaid invoice.
     for await (const invoice of ctx.stripe.invoices.list({ customer, status: "open", limit: 100 })) {
-      if (invoice.amount_remaining > 0) {
+      if (invoice.amount_remaining > 0 && invoice.parent?.subscription_details) {
         throw new UnpaidInvoiceError(input.subjectId, invoice.id!, invoice.amount_remaining, invoice.currency, invoice.hosted_invoice_url ?? null);
       }
     }

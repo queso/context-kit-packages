@@ -314,6 +314,26 @@ describe("usage outbox", () => {
       expect(meterCalls()).toHaveLength(0);
     });
 
+    test("last month's usage is failed when a cancellation leaves its invoice a draft", async () => {
+      // Canceled 10 minutes into the new period, while the previous invoice still takes usage.
+      clock = new Date("2026-01-01T00:20:00Z");
+      await ctx.db.update(billingSubscription).set({ status: "canceled", endedAt: new Date("2026-01-01T00:10:00Z") });
+      await enqueueUsage(ctx, { sourceId: "run_dec", subjectId: "100", value: 3, occurredAt: new Date("2025-12-31T23:00:00Z") });
+      expect((await reportPendingUsage(ctx)).failed).toBe(1);
+      expect(await rowFor("run_dec")).toMatchObject({ status: "failed", lastError: "canceled_before_invoice_finalized" });
+      expect(meterCalls()).toHaveLength(0);
+    });
+
+    test("a new subscription does not hide that the usage belongs to a period cut short", async () => {
+      const [old] = await ctx.db.select().from(billingSubscription);
+      await ctx.db.update(billingSubscription).set({ status: "canceled", endedAt: new Date("2026-01-20T11:00:00Z") });
+      await ctx.db.insert(billingSubscription).values({ ...old!, stripeSubscriptionId: "sub_new", currentPeriodStart: new Date("2026-01-20T11:30:00Z") });
+      await enqueueUsage(ctx, { sourceId: "run_old", subjectId: "100", value: 3, occurredAt: new Date("2026-01-20T10:55:00Z") });
+      await enqueueUsage(ctx, { sourceId: "run_new", subjectId: "100", value: 3, occurredAt: new Date("2026-01-20T11:45:00Z") });
+      expect(await reportPendingUsage(ctx)).toMatchObject({ failed: 1, sent: 1 });
+      expect(await rowFor("run_old")).toMatchObject({ status: "failed", lastError: "canceled_without_final_invoice" });
+    });
+
     test("a cancellation at the period end still bills that period", async () => {
       const end = new Date("2026-02-01T00:00:00Z");
       clock = new Date("2026-02-01T00:20:00Z");
@@ -431,6 +451,14 @@ describe("usage outbox", () => {
         expect(await reportPendingUsage(ctx, { limit: 1 })).toMatchObject({ sent: 1, blocked: 0 });
         await expect(reportPendingUsage(ctx)).rejects.toBeInstanceOf(UsageReportingBlockedError);
         expect((await reportPendingUsage(ctx)).sent).toBe(1);
+      });
+
+      test("the error reports the cause that stopped the run, not an earlier error of one row", async () => {
+        await enqueueUsage(ctx, { sourceId: "run_1", subjectId: "100", value: 3, occurredAt: NOW });
+        await enqueueUsage(ctx, { sourceId: "run_2", subjectId: "100", value: 3, occurredAt: NOW });
+        fake.failNext((r) => r.params.identifier === "run_1", 400, 1, { error: { type: "invalid_request_error", message: "Something new." } });
+        fake.failNext((r) => r.params.identifier === "run_2", 401, 1, { error: { type: "invalid_request_error", message: "Expired key." } });
+        expect(await reportPendingUsage(ctx).catch((e) => e)).toMatchObject({ reason: "authentication", statusCode: 401 });
       });
 
       test("an allowlisted row error whose message mentions a meter fails the row instead of blocking", async () => {

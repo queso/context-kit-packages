@@ -271,6 +271,7 @@ describe("createCheckoutSession: a second subscription or an unpaid invoice", ()
     // Nothing left to pay, or another customer's invoice, does not stop a Checkout.
     Object.assign(invoice!, { amount_remaining: 0 });
     fake.invoices.set("in_other", { ...invoice!, id: "in_other", customer: "cus_other", amount_remaining: 500 });
+    fake.invoices.set("in_manual", { ...invoice!, id: "in_manual", parent: null, amount_remaining: 500 });
     expect((await createCheckoutSession(ctx, input)).url).toStartWith("https://checkout.stripe.com/");
   });
 

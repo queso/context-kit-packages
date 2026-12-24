@@ -202,7 +202,8 @@ async function checkUsage(sql: SQL) {
   // Pro includes 250: the first run stays inside it, the second passes it by 20, and its repeat adds nothing.
   const got = rows.map((row: { source_id: string; value: number; status: string }) => `${row.source_id} ${row.value} ${row.status}`);
   check(got.slice(0, 2).join() === "run_1 0 skipped,run_2 20 pending", "240 and 30 credits on Pro enqueue 20 credits of overage, once", got);
-  check(got.slice(2).join() === "run_3 10 pending", "a run whose plan ended meanwhile is billed under the plan that let it in", got);
+  check(got[2] === "run_3 10 pending", "a run whose plan ended meanwhile is billed under the plan that let it in", got);
+  check(got[3] === "run_4 0 skipped", "a run of last month counts against last month's allowance", got);
 }
 
 async function checkHttp(sql: SQL) {

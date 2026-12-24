@@ -102,6 +102,20 @@ describe("reconcile", () => {
     expect((await ctx.db.select().from(billingSubscription)).map((r) => r.subjectId).sort()).toEqual(["2", "3"]);
   });
 
+  test("with repairCustomers, a subject whose check fails does not stop the repair of the others", async () => {
+    fake.putCustomer("cus_a1", { subject_id: "a" });
+    fake.putCustomer("cus_a2", { subject_id: "a" });
+    fake.putCustomer("cus_b", { subject_id: "b" });
+    fake.putSubscription({ id: "sub_b", customer: "cus_b", status: "active", priceIds: ["price_pro"] });
+    fake.failNext((r) => r.path === "/v1/subscriptions" && String(r.params.customer).startsWith("cus_a"), 500);
+
+    const error = await reconcile(ctx, { repairCustomers: true }).catch((e) => e);
+
+    expect(error).toBeInstanceOf(ReconcileError);
+    expect(error.failures).toHaveLength(1);
+    expect((await ctx.db.select().from(billingSubscription)).map((r) => r.subjectId)).toEqual(["b"]);
+  });
+
   test("with repairCustomers, restores a lost mapping from the customer's subject_id metadata", async () => {
     fake.putCustomer("cus_lost", { subject_id: "77" });
     fake.putCustomer("cus_foreign", {});

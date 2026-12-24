@@ -206,4 +206,9 @@ describe("bootstrapCatalog", () => {
     await expect(bootstrapCatalog(fake.client(), testConfig, change(catalog))).rejects.toThrow(message);
     expect(fake.requests.filter((r) => r.method === "POST")).toHaveLength(0);
   });
+
+  test("an upper-case currency in the catalog is the same currency", async () => {
+    await bootstrapCatalog(fake.client(), testConfig, { ...catalog, currency: "USD" });
+    expect((await bootstrapCatalog(fake.client(), testConfig, { ...catalog, currency: "USD" })).created).toEqual([]);
+  });
 });

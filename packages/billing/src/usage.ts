@@ -279,6 +279,11 @@ type SubscriptionRow = {
   intervalCount: number | null;
 };
 
+/** Whether a subscription was canceled at once, before its period ended. */
+function wasCutShort(s: SubscriptionRow): boolean {
+  return s.endedAt !== null && s.end !== null && s.endedAt < s.end;
+}
+
 type Outcome =
   | { kind: "sent" | "retry" | "failed" | "late" | "needsReview" }
   | { kind: "blocked"; reason: BlockedReason; message: string; stopAll: boolean; statusCode?: number; stripeCode?: string };
@@ -366,30 +371,43 @@ async function reportOne(ctx: BillingContext, row: Row, leaseId: string, now: Da
     return { kind: "blocked", reason: "unsupported_period", message, stopAll: false };
   }
 
+  const graceMs = (ctx.config.invoiceGraceHours ?? 1) * HOUR_MS;
+
+  // An immediate cancellation bills nothing for the period it cuts short, or
+  // billed it at that moment (invoice_now), and it stops the previous period's
+  // draft invoice from finalizing by itself. Sending would show such a row as
+  // sent although nothing bills it. This also holds when the subject has
+  // subscribed again since, unless that subscription was already running.
+  const cut = live && live.start && live.start <= row.occurredAt ? undefined : subs.find((s) => wasCutShort(s) && row.occurredAt < s.endedAt!);
+  if (cut?.start && row.occurredAt >= previousMonthStart(cut.start)) {
+    if (row.occurredAt >= cut.start) {
+      await finish({ status: "failed", lastError: "canceled_without_final_invoice" });
+      return { kind: "failed" };
+    }
+    if (now.getTime() < cut.start.getTime() + graceMs) {
+      await finish({ status: "failed", lastError: "canceled_before_invoice_finalized" });
+      return { kind: "failed" };
+    }
+    await finish({ status: "late", lastError: null });
+    return { kind: "late" };
+  }
+
   // `periodStart` is where the current period begins; the invoice for the period
   // before it keeps taking usage for invoiceGraceHours after it.
   let periodStart: Date;
   if (!live) {
     // An ended subscription bills its last period on a final invoice and nothing after it.
-    const cutShort = sub.endedAt !== null && sub.end !== null && sub.endedAt < sub.end;
-    const endedAt = cutShort ? sub.endedAt! : (sub.end ?? sub.start);
+    const endedAt = wasCutShort(sub) ? sub.endedAt! : (sub.end ?? sub.start);
     if (row.occurredAt >= endedAt) {
       await finish({ status: "failed", lastError: "no_active_subscription" });
       return { kind: "failed" };
     }
-    if (cutShort && row.occurredAt >= sub.start) {
-      // An immediate cancellation bills nothing for the period it cuts short,
-      // or billed it at that moment (invoice_now). Either way this row is too late.
-      await finish({ status: "failed", lastError: "canceled_without_final_invoice" });
-      return { kind: "failed" };
-    }
-    periodStart = cutShort ? sub.start : endedAt;
+    periodStart = endedAt;
   } else {
     // If the stored period has already ended (its renewal not synced yet), the
     // next period began at `end`.
     periodStart = sub.end && now >= sub.end ? sub.end : sub.start;
   }
-  const graceMs = (ctx.config.invoiceGraceHours ?? 1) * HOUR_MS;
   const previousInvoiceOpen = now.getTime() < periodStart.getTime() + graceMs;
   const fromPreviousPeriod = row.occurredAt < periodStart;
   const olderThanPreviousPeriod = row.occurredAt < previousMonthStart(periodStart);
@@ -534,7 +552,8 @@ export async function reportPendingUsage(
         continue;
       }
       summary.blocked++;
-      firstBlock ??= outcome;
+      // The cause that stops the run is the one to report.
+      if (!firstBlock || outcome.stopAll) firstBlock = outcome;
       if (outcome.stopAll) break;
     }
   } finally {
