@@ -27,6 +27,10 @@ set. `Build tarball` is left out because it runs only on PRs that change the rel
 `Install in context-kit (Postgres)` clones the starter's main branch, so it can fail for a reason
 outside the PR. The PR then goes to a maintainer.
 
+How the check reads a diff: a test file is one under `__tests__/`, `test/` or `tests/`, or one named
+`*.test.*` or `*.spec.*`. An assertion line contains `expect`, `assert` or a matcher such as
+`.toBe`. The route rule matches single added and removed lines in every file of the PR.
+
 ```yaml
 max_changed_lines: 200  # small enough to read in one sitting
 max_changed_files: 8  # keeps a verdict to one focused change
@@ -68,6 +72,6 @@ deny_kinds:
   - test_deleted_skipped_or_loosened  # deleted test, added skip/only, or fewer assertion lines
   - expected_value_edited  # a removed or edited assertion line in a test file
   # new or changed route handler or server action:
-  - route_action_added_or_changed  # diff matches export ((async )?function|const) (GET|POST|PUT|PATCH|DELETE)\b|['"]use server['"]
+  - route_action_added_or_changed  # diff matches export ((async )?function|const) (GET|POST|PUT|PATCH|DELETE)\b|export (const )?\{[^}]*\b(GET|POST|PUT|PATCH|DELETE)\b|['"]use server['"]
   - missing_issue_reference  # PR body must say Refs #n to an issue labelled agent
 ```
