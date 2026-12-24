@@ -4,6 +4,31 @@ All notable changes to `@context-kit/auth` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.0] - 2026-12-24
+
+### Breaking
+
+- Better Auth is now `^1.7.32` (was `^1.4.18`). It fixes the advisories published against 1.4 to 1.7.15. The database tables are unchanged, so there is no migration
+- The `drizzle-orm` peer range is `^0.45.2` (was `>=0.41.0`), which is what Better Auth 1.7 accepts for the 0.x line
+- `getSession()`, `getUser()` and the middleware no longer extend the session. They cannot send the browser a new cookie, so extending moved the expiry in the database while the cookie kept the old one. The client's `useSession()` still extends both
+- The middleware always leaves `signInPath` and Better Auth's own routes (`/api/auth`) open, also when `protectedRoutes` covers them
+
+### Added
+
+- `disableSignUp` option for `createAuth()`. The server refuses email sign-up with a 400, and a social provider only signs in an account that already exists
+- `createUser()` and the `context-kit-auth create-user` command, which create a user with an email and password while sign-up is off
+- `requireSession()` and `requireUser()`, which redirect to the sign-in page when there is no session
+- `publicRoutes` option for `createAuthMiddleware()`, for webhook receivers and OAuth callbacks under a protected prefix
+- `CreateUserInput`, `MiddlewareConfig` and `RequireSessionOptions` type exports from the main entry point
+
+### Fixed
+
+- The middleware's `callbackUrl` keeps the query string of the page the user asked for
+- A percent-encoded path such as `/%64ashboard` is matched against `protectedRoutes` in its decoded form too
+- A `protectedRoutes` RegExp with the `g` or `y` flag no longer lets every second request through
+- A path such as `/apiary` is treated as a page, not as an API route
+- A social provider given as a function no longer throws "missing a valid clientId"
+
 ## [0.2.0] - 2026-09-10
 
 ### Breaking

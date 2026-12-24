@@ -1,5 +1,5 @@
 import { describe, test, expect, mock, beforeAll } from "bun:test";
-import type { AuthInstance, SessionData } from "../types";
+import type { AuthInstance, MiddlewareConfig, SessionData } from "../types";
 
 // Mock next/server before any middleware import so that the module is
 // resolved without needing Next.js installed as a dependency. The stubs
@@ -214,5 +214,63 @@ describe("createAuthMiddleware", () => {
     const publicReq = new Request("http://localhost:3000/pricing");
     const publicRes = await middleware(publicReq as never);
     expect(publicRes.status).toBe(200);
+  });
+});
+
+describe("createAuthMiddleware route rules", () => {
+  async function run(url: string, config: Partial<MiddlewareConfig> = {}, session: SessionData | null = null) {
+    const { createAuthMiddleware } = await import("../middleware");
+    const middleware = createAuthMiddleware(createMockAuth(session), { protectedRoutes: ["/"], ...config });
+    return middleware(new Request(`http://localhost:3000${url}`) as never);
+  }
+
+  test("lets unprotected and signed-in requests continue", async () => {
+    expect((await run("/about", { protectedRoutes: ["/dashboard"] })).status).toBe(200);
+    expect((await run("/dashboard", {}, fakeSessionData)).status).toBe(200);
+  });
+
+  test("leaves publicRoutes open, on whole path segments", async () => {
+    const config = { publicRoutes: ["/api/webhooks", "/api/oauth/", /^\/status$/g] };
+    for (const path of ["/api/webhooks", "/api/webhooks/shopify", "/api/oauth/tiktok/callback", "/status", "/status"]) {
+      expect((await run(path, config)).status).toBe(200);
+    }
+    expect((await run("/api/webhooks-admin", config)).status).toBe(401);
+    expect((await run("/statuses", config)).status).toBe(302);
+  });
+
+  test("always leaves the sign-in page and Better Auth's routes open", async () => {
+    expect((await run("/login", { signInPath: "/login" })).status).toBe(200);
+    expect((await run("/api/auth/sign-in/email")).status).toBe(200);
+    expect((await run("/sign-in", { signInPath: "/login" })).status).toBe(302);
+  });
+
+  test("a sign-in page at / does not open the rest of the app", async () => {
+    expect((await run("/", { signInPath: "/" })).status).toBe(200);
+    expect((await run("/dashboard", { signInPath: "/" })).status).toBe(302);
+  });
+
+  test("a sign-in path with a query does not redirect to itself", async () => {
+    const config = { signInPath: "/login?from=app" };
+    expect((await run("/login?from=app", config)).status).toBe(200);
+    expect((await run("/orders", config)).headers.get("location")).toBe(
+      "http://localhost:3000/login?from=app&callbackUrl=%2Forders"
+    );
+  });
+
+  test("a percent-encoded path cannot avoid protection or borrow a public prefix", async () => {
+    expect((await run("/%64ashboard", { protectedRoutes: ["/dashboard"] })).status).toBe(302);
+    expect((await run("/api/webhooks%2F..%2Fprivate", { publicRoutes: [/^\/api\/webhooks\//] })).status).toBe(401);
+    expect((await run("/%E0%A4%A")).status).toBe(302);
+  });
+
+  test("only paths under /api get a 401", async () => {
+    expect((await run("/api")).status).toBe(401);
+    expect((await run("/apiary")).status).toBe(302);
+  });
+
+  test("callbackUrl keeps the query and drops Next's _rsc parameter", async () => {
+    const response = await run("/orders?tab=a&_rsc=abc");
+    const location = new URL(response.headers.get("location") ?? "");
+    expect(location.searchParams.get("callbackUrl")).toBe("/orders?tab=a");
   });
 });

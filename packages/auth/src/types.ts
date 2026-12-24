@@ -47,6 +47,15 @@ export interface AuthConfig {
   sessionDuration?: number;
 
   /**
+   * Turns public sign-up off. The server refuses `POST /api/auth/sign-up/email`
+   * with a 400, and a social sign-in only works for an account that already
+   * exists. Create users with `createUser()` or the `context-kit-auth
+   * create-user` command.
+   * @default false
+   */
+  disableSignUp?: boolean;
+
+  /**
    * Password validation rules for email/password auth.
    */
   passwordRules?: PasswordRules;
@@ -86,7 +95,6 @@ export interface AuthConfig {
     url: string;
     token: string;
   }) => Promise<void>;
-
 }
 
 /**
@@ -112,19 +120,60 @@ export interface SessionData {
 }
 
 /**
+ * Options for `requireSession()` and `requireUser()`.
+ */
+export interface RequireSessionOptions {
+  /**
+   * The path to redirect unauthenticated users to.
+   * @default "/sign-in"
+   */
+  signInPath?: string;
+
+  /**
+   * Path to return to after signing in, sent as `?callbackUrl=`. A Server
+   * Component cannot read its own path, so pass it if you want the redirect
+   * back. The middleware fills this in on its own.
+   */
+  callbackUrl?: string;
+}
+
+/**
+ * Input for `createUser()`.
+ */
+export interface CreateUserInput {
+  email: string;
+  password: string;
+  /** Display name. Defaults to the email address. */
+  name?: string;
+}
+
+/**
  * Configuration for the Next.js middleware that protects routes.
- *
- * v0.1 supports pattern-based route matching only.
  */
 export interface MiddlewareConfig {
   /**
    * Array of route path patterns to protect.
-   * Unauthenticated requests to these paths are redirected to `signInPath`.
+   * Unauthenticated requests to these paths are redirected to `signInPath`,
+   * or get a 401 if the path is under `/api`.
    *
-   * Supports string prefixes or RegExp patterns.
+   * A string matches every path that starts with it. `"/"` protects everything
+   * the middleware runs on.
    * @example ["/dashboard", "/settings", /^\/admin/]
    */
   protectedRoutes: Array<string | RegExp>;
+
+  /**
+   * Paths to leave open even though `protectedRoutes` covers them, such as
+   * webhook receivers and OAuth callbacks from other services.
+   *
+   * A string matches that path and everything below it, on whole path
+   * segments: `"/api/webhooks"` matches `/api/webhooks/shopify` and does not
+   * match `/api/webhooks-admin`. `"/"` matches the root page only.
+   *
+   * `signInPath` and Better Auth's own routes (`/api/auth`) are always open.
+   * @example ["/api/webhooks", "/api/oauth"]
+   */
+  publicRoutes?: Array<string | RegExp>;
 
   /**
    * The path to redirect unauthenticated users to.
