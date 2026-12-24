@@ -11,10 +11,18 @@ import { reconcile } from "./reconcile.js";
 import type { BillingConfig, BillingContext, BillingDb } from "./types.js";
 
 export type { BillingConfig, BillingContext, BillingDb, PlanDefinition } from "./types.js";
-export { validateConfig } from "./config.js";
+export { validateConfig, UnknownPlanError } from "./config.js";
 export { createStripeClient, STRIPE_API_VERSION, type StripeClientOptions } from "./stripe-client.js";
 export { ensureCustomer, getCustomerId, type CustomerDetails } from "./customers.js";
-export { getEntitlement, resolveEntitlement, type Entitlement, type EntitlementReason } from "./entitlement.js";
+export {
+  getEntitlement,
+  resolveEntitlement,
+  type Entitlement,
+  type EntitlementReason,
+  type EntitlementSubscription,
+  type NoPlanEntitlement,
+  type PlanEntitlement,
+} from "./entitlement.js";
 export { syncSubscription, syncCustomerSubscriptions, type SyncResult } from "./subscriptions.js";
 export { createWebhookHandler, processEvent, type EventOutcome, type WebhookHandlerOptions } from "./webhooks.js";
 export {
@@ -61,7 +69,7 @@ export type CreateBillingOptions = {
  *   db,
  *   secretKey: process.env.STRIPE_SECRET_KEY!,
  *   webhookSecret: process.env.STRIPE_WEBHOOK_SECRET,
- *   config: { plans: { ... }, freePlan: "free", overage: { ... }, gracePeriodDays: 7 },
+ *   config: { plans: { ... }, fallbackPlan: null, overage: { ... }, gracePeriodDays: 7 },
  * });
  * ```
  */

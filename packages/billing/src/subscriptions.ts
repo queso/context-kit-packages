@@ -1,6 +1,6 @@
 import { eq } from "drizzle-orm";
 import type Stripe from "stripe";
-import { planForLookupKey } from "./config.js";
+import { hasPlan, planForLookupKey } from "./config.js";
 import { billingLock } from "./locks.js";
 import { billingCustomer, billingSubscription } from "./schema/postgres.js";
 import type { BillingContext } from "./types.js";
@@ -25,7 +25,7 @@ function planKeyForPrice(ctx: BillingContext, price: Stripe.Price): string | nul
   // price migrations tag every plan price with metadata.plan_key so it is still
   // recognised.
   const tagged = price.metadata?.plan_key;
-  return tagged && tagged in ctx.config.plans ? tagged : null;
+  return tagged && hasPlan(ctx.config, tagged) ? tagged : null;
 }
 
 /**
@@ -120,7 +120,7 @@ async function storeSubscription(
   const baseItem = items.find((i) => i !== overageItem && i.price.recurring?.usage_type !== "metered");
 
   const now = ctx.now?.() ?? new Date();
-  // Only past_due has a grace period; unpaid is on free limits by design (#7).
+  // Only past_due has a grace period; unpaid gives no paid plan by design (#7).
   const pastDueSince = sub.status === "past_due" ? await firstUnpaidAt(ctx, sub, now) : null;
 
   const values = {

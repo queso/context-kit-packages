@@ -63,7 +63,7 @@ const config: BillingConfig = {
     team: { includedUnits: 750, priceLookupKey: "ckb_live_team_monthly" },
     fleet: { includedUnits: 2000, priceLookupKey: "ckb_live_fleet_monthly" },
   },
-  freePlan: "free",
+  fallbackPlan: "free",
   overage: { priceLookupKey: "ckb_live_credit_overage", meterEventName: "ckb_live_credits" },
   gracePeriodDays: 7,
 };

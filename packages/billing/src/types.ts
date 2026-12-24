@@ -12,8 +12,8 @@ export interface PlanDefinition {
   /** Credits (or other units) included each billing period. A non-negative integer. */
   includedUnits: number;
   /**
-   * Lookup key of the plan's monthly licensed Stripe price. Omitted for the free
-   * plan, which has no Stripe price.
+   * Lookup key of the plan's monthly licensed Stripe price. Every plan has one
+   * except `fallbackPlan`, which nobody pays for.
    */
   priceLookupKey?: string;
 }
@@ -21,8 +21,12 @@ export interface PlanDefinition {
 export interface BillingConfig {
   /** Every plan the app offers, keyed by the app's own plan key. */
   plans: Record<string, PlanDefinition>;
-  /** Key of the plan a subject is on without a paying subscription. */
-  freePlan: string;
+  /**
+   * The plan a subject is on without a qualifying subscription: a key of `plans`
+   * for an app with a free tier, or `null` for an app without one. With `null`,
+   * such a subject has no plan and no included units.
+   */
+  fallbackPlan: string | null;
   overage: {
     /** Lookup key of the metered per-unit price that bills usage above the allowance. */
     priceLookupKey: string;

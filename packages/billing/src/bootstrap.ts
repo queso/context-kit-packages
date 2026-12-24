@@ -57,7 +57,7 @@ export async function bootstrapCatalog(
   config: BillingConfig,
   catalog: Catalog
 ): Promise<BootstrapResult> {
-  const paid = Object.entries(config.plans).filter(([key]) => key !== config.freePlan);
+  const paid = Object.entries(config.plans).filter(([key]) => key !== config.fallbackPlan);
   for (const [key] of paid) {
     const entry = catalog.plans[key];
     if (!entry) throw new Error(`catalog.plans has no entry for paid plan "${key}"`);

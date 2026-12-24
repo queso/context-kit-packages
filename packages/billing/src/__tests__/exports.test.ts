@@ -36,8 +36,8 @@ describe("createBilling", () => {
 
   test("validates the config up front", async () => {
     const { db } = await createTestDb();
-    expect(() => pkg.createBilling({ db, stripe: fake.client(), config: { ...testConfig, freePlan: "x" } })).toThrow(
-      /freePlan/
+    expect(() => pkg.createBilling({ db, stripe: fake.client(), config: { ...testConfig, fallbackPlan: "x" } })).toThrow(
+      /fallbackPlan/
     );
   });
 

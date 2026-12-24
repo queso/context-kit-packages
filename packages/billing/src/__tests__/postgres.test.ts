@@ -1,4 +1,4 @@
-import { describe, test, expect, afterAll } from "bun:test";
+import { describe, test, expect, afterAll, setDefaultTimeout } from "bun:test";
 import postgres from "postgres";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { sql } from "drizzle-orm";
@@ -40,6 +40,9 @@ if (!hasPostgres) {
     `Skipping billing Postgres tests (the suite drops and recreates the billing tables). Missing: ${missing.join(", ")}`
   );
 }
+
+// Each test pushes the schema to a real server first, which is slow on a loaded machine.
+setDefaultTimeout(30_000);
 
 const clients: ReturnType<typeof postgres>[] = [];
 afterAll(async () => {

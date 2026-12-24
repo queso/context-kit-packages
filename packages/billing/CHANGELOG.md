@@ -14,7 +14,7 @@ First release.
 - Drizzle Postgres tables: `billing_customer`, `billing_subscription`, `billing_webhook_event`, `billing_usage_report`
 - `ensureCustomer`: one Stripe customer per subject, created with an idempotency key
 - Subscription sync from the API (`syncSubscription`, `syncCustomerSubscriptions`) and `reconcile` to rebuild state
-- `getEntitlement` / `resolveEntitlement`: the plan-gating read, with a grace period for `past_due`
+- `getEntitlement` / `resolveEntitlement`: the plan-gating read, with a grace period for `past_due`. `fallbackPlan` in the config names the plan of a subject without a qualifying subscription, or is `null` for no plan and zero included units (`NoPlanEntitlement`)
 - Webhook Route Handler with signature verification and an idempotent event store; payloads are never applied, objects are re-fetched
 - Meter-event outbox (`enqueueUsage`, `reportPendingUsage`) that reports each usage record once, and `computeOverage`. Rows are claimed with a lease and sent outside any transaction; Stripe's refusal of an identifier it already holds ends a row as sent; credential, permission, meter and unrecognised errors leave rows pending and throw `UsageReportingBlockedError`; monthly subscriptions only
 - Hosted Checkout (anchored to the 1st of the month, UTC), success-page fulfilment (`completeCheckout`) and Customer Portal sessions

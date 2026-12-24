@@ -6,6 +6,7 @@ import {
   nextMonthStartUtc,
   AlreadySubscribedError,
 } from "../checkout";
+import { UnknownPlanError } from "../config";
 import { billingCustomer, billingSubscription } from "../schema/postgres";
 import { createTestDb } from "./helpers/db";
 import { FakeStripe } from "./helpers/fake-stripe";
@@ -174,8 +175,8 @@ describe("createCheckoutSession", () => {
     expect(checkoutCreates()).toHaveLength(0);
   });
 
-  test("refuses the free plan", async () => {
-    await expect(createCheckoutSession(ctx, { ...input, plan: "free" })).rejects.toThrow(/free plan/);
+  test("refuses the fallback plan, which has no price", async () => {
+    await expect(createCheckoutSession(ctx, { ...input, plan: "free" })).rejects.toBeInstanceOf(UnknownPlanError);
     expect(checkoutCreates()).toHaveLength(0);
   });
 

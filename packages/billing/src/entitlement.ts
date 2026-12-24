@@ -1,4 +1,5 @@
 import { eq } from "drizzle-orm";
+import { hasPlan } from "./config.js";
 import { billingSubscription } from "./schema/postgres.js";
 import type { BillingConfig, BillingContext } from "./types.js";
 
@@ -9,7 +10,7 @@ export type EntitlementReason =
   | "subscription"
   /** past_due, still inside the grace period. */
   | "grace"
-  /** past_due and the grace period has ended: free limits apply. */
+  /** past_due and the grace period has ended: the fallback plan applies. */
   | "grace_expired"
   /** unpaid, canceled, incomplete, incomplete_expired or paused. */
   | "inactive"
@@ -17,27 +18,43 @@ export type EntitlementReason =
   | "unknown_plan"
   | "no_subscription";
 
-export interface Entitlement {
+export interface EntitlementSubscription {
+  id: string;
+  status: string;
+  planKey: string | null;
+  currentPeriodStart: Date | null;
+  currentPeriodEnd: Date | null;
+  cancelAt: Date | null;
+  trialEnd: Date | null;
+  /** For past_due: when the paid plan stops applying. */
+  graceEndsAt: Date | null;
+}
+
+interface EntitlementBase {
   subjectId: string;
+  reason: EntitlementReason;
+  /** The subscription the answer is based on, if any. */
+  subscription: EntitlementSubscription | null;
+}
+
+/** A plan applies: the one paid for, or the config's `fallbackPlan`. */
+export interface PlanEntitlement extends EntitlementBase {
   /** The plan whose limits apply right now. */
   plan: string;
   includedUnits: number;
   /** True when a paid plan applies (including inside the grace period). */
   paid: boolean;
-  reason: EntitlementReason;
-  /** The subscription the answer is based on, if any. */
-  subscription: {
-    id: string;
-    status: string;
-    planKey: string | null;
-    currentPeriodStart: Date | null;
-    currentPeriodEnd: Date | null;
-    cancelAt: Date | null;
-    trialEnd: Date | null;
-    /** For past_due: when the paid plan stops applying. */
-    graceEndsAt: Date | null;
-  } | null;
 }
+
+/** No qualifying subscription, and the config has no `fallbackPlan`. `reason` says why. */
+export interface NoPlanEntitlement extends EntitlementBase {
+  plan: null;
+  includedUnits: 0;
+  paid: false;
+}
+
+/** `plan === null` narrows to NoPlanEntitlement. */
+export type Entitlement = PlanEntitlement | NoPlanEntitlement;
 
 const DAY_MS = 86_400_000;
 const GOOD_STANDING = new Set(["active", "trialing"]);
@@ -56,7 +73,7 @@ function evaluate(config: BillingConfig, row: SubscriptionRow, now: Date): Candi
   const graceStart = row.pastDueSince ?? row.currentPeriodStart ?? row.syncedAt;
   const graceEndsAt =
     row.status === "past_due" ? new Date(graceStart.getTime() + config.gracePeriodDays * DAY_MS) : null;
-  const known = row.planKey !== null && row.planKey in config.plans;
+  const known = hasPlan(config, row.planKey);
 
   let reason: EntitlementReason;
   if (GOOD_STANDING.has(row.status)) reason = "subscription";
@@ -82,7 +99,6 @@ export function resolveEntitlement(
   rows: SubscriptionRow[],
   now: Date
 ): Entitlement {
-  const free = config.plans[config.freePlan]!;
   const candidates = rows.map((r) => evaluate(config, r, now));
   const paid = candidates
     .filter((c) => c.plan !== null)
@@ -103,35 +119,25 @@ export function resolveEntitlement(
         b.row.syncedAt.getTime() - a.row.syncedAt.getTime()
     )[0];
 
-  if (!chosen) {
-    return {
-      subjectId,
-      plan: config.freePlan,
-      includedUnits: free.includedUnits,
-      paid: false,
-      reason: "no_subscription",
-      subscription: null,
-    };
-  }
-
-  const plan = chosen.plan ?? config.freePlan;
-  return {
+  const base: EntitlementBase = {
     subjectId,
-    plan,
-    includedUnits: config.plans[plan]!.includedUnits,
-    paid: chosen.plan !== null,
-    reason: chosen.reason,
-    subscription: {
-      id: chosen.row.stripeSubscriptionId,
-      status: chosen.row.status,
-      planKey: chosen.row.planKey,
-      currentPeriodStart: chosen.row.currentPeriodStart,
-      currentPeriodEnd: chosen.row.currentPeriodEnd,
-      cancelAt: chosen.row.cancelAt,
-      trialEnd: chosen.row.trialEnd,
-      graceEndsAt: chosen.graceEndsAt,
-    },
+    reason: chosen?.reason ?? "no_subscription",
+    subscription: chosen
+      ? {
+          id: chosen.row.stripeSubscriptionId,
+          status: chosen.row.status,
+          planKey: chosen.row.planKey,
+          currentPeriodStart: chosen.row.currentPeriodStart,
+          currentPeriodEnd: chosen.row.currentPeriodEnd,
+          cancelAt: chosen.row.cancelAt,
+          trialEnd: chosen.row.trialEnd,
+          graceEndsAt: chosen.graceEndsAt,
+        }
+      : null,
   };
+  const plan = chosen?.plan ?? config.fallbackPlan;
+  if (plan === null) return { ...base, plan: null, includedUnits: 0, paid: false };
+  return { ...base, plan, includedUnits: config.plans[plan]!.includedUnits, paid: chosen?.plan != null };
 }
 
 /**

@@ -10,8 +10,12 @@ function isNonNegativeInteger(n: number): boolean {
  */
 export function validateConfig(config: BillingConfig): BillingConfig {
   const plans = Object.entries(config.plans);
-  if (!(config.freePlan in config.plans)) {
-    throw new Error(`billing config: freePlan "${config.freePlan}" is not one of plans`);
+  const fallback: unknown = config.fallbackPlan;
+  if (fallback !== null && typeof fallback !== "string") {
+    throw new Error("billing config: fallbackPlan must be a key of plans, or null when there is no free tier");
+  }
+  if (fallback !== null && !hasPlan(config, fallback)) {
+    throw new Error(`billing config: fallbackPlan "${fallback}" is not one of plans`);
   }
 
   const lookupKeys = new Map<string, string>();
@@ -21,14 +25,14 @@ export function validateConfig(config: BillingConfig): BillingConfig {
     if (!isNonNegativeInteger(plan.includedUnits)) {
       throw new Error(`billing config: plans.${key}.includedUnits must be a non-negative integer`);
     }
-    if (key === config.freePlan) {
+    if (key === config.fallbackPlan) {
       if (plan.priceLookupKey !== undefined) {
-        throw new Error(`billing config: the free plan "${key}" must not have a priceLookupKey`);
+        throw new Error(`billing config: the fallback plan "${key}" must not have a priceLookupKey`);
       }
       continue;
     }
     if (!plan.priceLookupKey) {
-      throw new Error(`billing config: paid plan "${key}" needs a priceLookupKey`);
+      throw new Error(`billing config: plan "${key}" needs a priceLookupKey`);
     }
     const clash = lookupKeys.get(plan.priceLookupKey);
     if (clash) {
@@ -47,6 +51,26 @@ export function validateConfig(config: BillingConfig): BillingConfig {
     throw new Error("billing config: invoiceGraceHours must be an integer from 0 to 72");
   }
   return config;
+}
+
+/** Whether `key` is one of the config's own plans. Plan keys can come from a form, so inherited names do not count. */
+export function hasPlan(config: BillingConfig, key: string | null): key is string {
+  return key !== null && Object.hasOwn(config.plans, key);
+}
+
+/** Thrown for a plan key that is not a plan the subject can buy: not in the config, or the fallback plan. */
+export class UnknownPlanError extends Error {
+  constructor(readonly plan: string) {
+    super(`"${plan}" is not a plan that can be bought`);
+    this.name = "UnknownPlanError";
+  }
+}
+
+/** The price lookup key of a plan the subject can buy. */
+export function lookupKeyForPlan(config: BillingConfig, key: string): string {
+  const lookupKey = hasPlan(config, key) && key !== config.fallbackPlan ? config.plans[key]!.priceLookupKey : undefined;
+  if (!lookupKey) throw new UnknownPlanError(key);
+  return lookupKey;
 }
 
 /** The plan key whose `priceLookupKey` matches, or undefined. */

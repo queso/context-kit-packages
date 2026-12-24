@@ -1,23 +1,36 @@
 import { describe, test, expect } from "bun:test";
 import { validateConfig } from "../config";
-import { testConfig } from "./helpers/config";
+import { noFreePlanConfig, testConfig } from "./helpers/config";
 
 describe("validateConfig", () => {
   test("accepts the OKtoMerge-shaped config", () => {
     expect(() => validateConfig(testConfig)).not.toThrow();
   });
 
-  test("rejects a free plan that is not in plans", () => {
-    expect(() => validateConfig({ ...testConfig, freePlan: "nope" })).toThrow(/freePlan/);
+  test("accepts a config without a free tier (fallbackPlan: null)", () => {
+    expect(() => validateConfig(noFreePlanConfig)).not.toThrow();
   });
 
-  test("rejects a free plan with a Stripe price", () => {
+  test.each(["nope", "toString"])("rejects a fallback plan that is not in plans: %s", (fallbackPlan) => {
+    expect(() => validateConfig({ ...testConfig, fallbackPlan })).toThrow(/fallbackPlan "/);
+  });
+
+  test("rejects a config that does not say what the fallback is, instead of assuming no plan", () => {
+    const { fallbackPlan: _, ...rest } = testConfig;
+    expect(() => validateConfig(rest as never)).toThrow(/fallbackPlan .*null/);
+  });
+
+  test("with no fallback plan, every plan needs a Stripe price", () => {
+    expect(() => validateConfig({ ...testConfig, fallbackPlan: null })).toThrow(/"free" needs a priceLookupKey/);
+  });
+
+  test("rejects a fallback plan with a Stripe price", () => {
     expect(() =>
       validateConfig({
         ...testConfig,
         plans: { ...testConfig.plans, free: { includedUnits: 50, priceLookupKey: "x" } },
       })
-    ).toThrow(/free plan/i);
+    ).toThrow(/fallback plan "free" must not have a priceLookupKey/);
   });
 
   test("rejects a paid plan without a price lookup key", () => {

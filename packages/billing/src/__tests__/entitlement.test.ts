@@ -1,9 +1,9 @@
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
-import { getEntitlement, resolveEntitlement, type SubscriptionRow } from "../entitlement";
+import { getEntitlement, resolveEntitlement, type NoPlanEntitlement, type SubscriptionRow } from "../entitlement";
 import { billingSubscription } from "../schema/postgres";
 import { createTestDb } from "./helpers/db";
 import { FakeStripe } from "./helpers/fake-stripe";
-import { testConfig } from "./helpers/config";
+import { noFreePlanConfig, testConfig } from "./helpers/config";
 import type { BillingContext } from "../types";
 
 const NOW = new Date("2026-01-20T00:00:00Z");
@@ -122,6 +122,48 @@ describe("resolveEntitlement", () => {
   test("a plan key no longer in the config gives the free plan", () => {
     const e = resolveEntitlement(testConfig, "1", [row({ planKey: "retired" })], NOW);
     expect(e).toMatchObject({ plan: "free", reason: "unknown_plan" });
+  });
+
+  describe("with fallbackPlan null (no free tier)", () => {
+    test("a subject with no subscription has no plan and no included units", () => {
+      expect(resolveEntitlement(noFreePlanConfig, "1", [], NOW)).toEqual({
+        subjectId: "1",
+        plan: null,
+        includedUnits: 0,
+        paid: false,
+        reason: "no_subscription",
+        subscription: null,
+      });
+    });
+
+    const eightDaysAgo = new Date(NOW.getTime() - 8 * DAY);
+    test.each([
+      ["a canceled subscription", { status: "canceled" }, "inactive"],
+      ["an unpaid subscription", { status: "unpaid" }, "inactive"],
+      ["past_due after the grace period", { status: "past_due", pastDueSince: eightDaysAgo }, "grace_expired"],
+      ["a price that is not a plan", { planKey: null }, "unknown_plan"],
+    ] as const)("%s gives no plan and says why", (_name, overrides, reason) => {
+      const e = resolveEntitlement(noFreePlanConfig, "1", [row(overrides)], NOW);
+      expect(e).toMatchObject({ plan: null, includedUnits: 0, paid: false, reason });
+      expect(e.subscription?.id).toBe("sub_1");
+    });
+
+    test("an active subscription and one in its grace period keep the paid plan", () => {
+      expect(resolveEntitlement(noFreePlanConfig, "1", [row({})], NOW)).toMatchObject({ plan: "pro", includedUnits: 250, paid: true });
+      expect(
+        resolveEntitlement(noFreePlanConfig, "1", [row({ status: "past_due", pastDueSince: new Date(NOW.getTime() - DAY) })], NOW)
+      ).toMatchObject({ plan: "pro", includedUnits: 250, paid: true, reason: "grace" });
+    });
+
+    test("the type narrows: a null plan is never paid and always has 0 units", () => {
+      const e = resolveEntitlement(noFreePlanConfig, "1", [], NOW);
+      if (e.plan !== null) throw new Error("expected no plan");
+      // These assignments fail the typecheck if NoPlanEntitlement widens.
+      const noPlan: NoPlanEntitlement = e;
+      const units: 0 = noPlan.includedUnits;
+      const paid: false = noPlan.paid;
+      expect([units, paid]).toEqual([0, false]);
+    });
   });
 
   test("with several subscriptions, the one with the largest allowance wins", () => {

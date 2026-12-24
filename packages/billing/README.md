@@ -53,17 +53,23 @@ export const billing = createBilling({
   webhookSecret: process.env.STRIPE_WEBHOOK_SECRET,   // whsec_..., enables billing.webhookHandler
   config: {
     plans: {
-      free: { includedUnits: 50 },
       pro: { includedUnits: 250, priceLookupKey: "okm_pro_monthly" },
       team: { includedUnits: 750, priceLookupKey: "okm_team_monthly" },
       fleet: { includedUnits: 2000, priceLookupKey: "okm_fleet_monthly" },
     },
-    freePlan: "free",
+    fallbackPlan: null,      // no free tier: without a qualifying subscription there is no plan
     overage: { priceLookupKey: "okm_credit_overage", meterEventName: "okm_credits" },
     gracePeriodDays: 7,
     invoiceGraceHours: 24,   // match the account's invoice finalization grace period
   },
 });
+```
+
+An app with a free tier names it instead. The fallback plan has no price, because nobody pays for it:
+
+```ts
+plans: { free: { includedUnits: 50 }, pro: { includedUnits: 250, priceLookupKey: "..." } },
+fallbackPlan: "free",
 ```
 
 `createBilling` validates the config and throws on a bad plan table, so a typo fails at startup.
@@ -108,7 +114,7 @@ invoice.payment_failed
 
 **Account settings to decide.**
 - *Invoice finalization grace period* (Billing settings). Usage reported after an invoice finalizes is never billed. Raise it (up to 72 hours) and set `invoiceGraceHours` to the same value.
-- *What happens after the last failed retry* (cancel, mark unpaid, or leave past due). The package handles all three; `gracePeriodDays` decides when a `past_due` subject drops to free limits.
+- *What happens after the last failed retry* (cancel, mark unpaid, or leave past due). The package handles all three; `gracePeriodDays` decides when a `past_due` subject loses its paid plan.
 - *Customer Portal*: enable payment method updates, invoice history and cancellation. The portal cannot change a subscription that has a metered price, so do not offer plan switching there.
 
 ## 4. Wire up Next.js
@@ -182,11 +188,17 @@ const ent = await billing.getEntitlement(String(account.id));
 
 It reads only the local tables, never Stripe. Rules:
 
-| Subscription status | Limits |
+| Subscription status | Plan |
 |---------------------|--------|
 | `active`, `trialing` | the paid plan |
-| `past_due` | the paid plan until `graceEndsAt` (oldest unpaid invoice finalized + `gracePeriodDays`; a renewal while past due does not restart it, and a payment since the stored date starts a new stretch), then free |
-| `unpaid`, `canceled`, `incomplete`, `incomplete_expired`, `paused`, none | free |
+| `past_due` | the paid plan until `graceEndsAt` (oldest unpaid invoice finalized + `gracePeriodDays`; a renewal while past due does not restart it, and a payment since the stored date starts a new stretch), then the fallback plan |
+| `unpaid`, `canceled`, `incomplete`, `incomplete_expired`, `paused`, none | the fallback plan |
+
+With `fallbackPlan: null` there is no fallback plan. The answer is then `{ plan: null, includedUnits: 0, paid: false, reason }`, and `reason` says why: `no_subscription`, `inactive`, `grace_expired`, or `unknown_plan` for a live subscription whose price is not in the config. The type is a union, so `if (ent.plan === null)` narrows to `NoPlanEntitlement`:
+
+```ts
+if (ent.plan === null) return deny("Choose a plan to run reviews", ent.reason);
+```
 
 The answer is about new work only. The package never stops work already running; gate new runs on `getEntitlement` and let running ones finish.
 

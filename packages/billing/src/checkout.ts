@@ -1,5 +1,6 @@
 import { and, eq, inArray } from "drizzle-orm";
 import type Stripe from "stripe";
+import { lookupKeyForPlan } from "./config.js";
 import { ensureCustomer, getCustomerId, assertSubjectId, type CustomerDetails } from "./customers.js";
 import { billingCustomer, billingSubscription } from "./schema/postgres.js";
 import { syncSubscription, type SyncResult } from "./subscriptions.js";
@@ -130,13 +131,9 @@ export async function createCheckoutSession(
   input: CheckoutInput
 ): Promise<{ id: string; url: string }> {
   assertSubjectId(input.subjectId);
-  const plan = ctx.config.plans[input.plan];
-  if (!plan) throw new Error(`Unknown plan "${input.plan}"`);
-  if (input.plan === ctx.config.freePlan || !plan.priceLookupKey) {
-    throw new Error("The free plan has no Checkout; it needs no payment");
-  }
+  const planLookupKey = lookupKeyForPlan(ctx.config, input.plan);
 
-  const prices = await resolvePricesByLookupKey(ctx.stripe, [plan.priceLookupKey, ctx.config.overage.priceLookupKey]);
+  const prices = await resolvePricesByLookupKey(ctx.stripe, [planLookupKey, ctx.config.overage.priceLookupKey]);
 
   // The live-subscription check, the expiry of older open sessions and the
   // create run under one lock per subject, so two concurrent calls cannot each
@@ -163,7 +160,7 @@ export async function createCheckoutSession(
     const params = buildCheckoutParams(ctx.config, {
       subjectId: input.subjectId,
       customer,
-      basePriceId: prices.get(plan.priceLookupKey!)!.id,
+      basePriceId: prices.get(planLookupKey)!.id,
       overagePriceId: prices.get(ctx.config.overage.priceLookupKey)!.id,
       successUrl: input.successUrl,
       cancelUrl: input.cancelUrl,
