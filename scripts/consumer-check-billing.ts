@@ -249,7 +249,9 @@ async function checkHttp(sql: SQL) {
   // Nothing is enqueued yet, so the reporter has nothing to send to Stripe.
   const cron = (secret: string) =>
     fetch(`${origin}/api/cron/billing-usage`, { headers: { authorization: `Bearer ${secret}` }, signal: AbortSignal.timeout(15_000) });
-  check((await cron("wrong")).status === 401, "the usage job refuses a wrong secret (401)");
+  const sameLength = `x${CRON_SECRET.slice(1)}`;
+  const refused = [(await cron("wrong")).status, (await cron(sameLength)).status, (await cron("")).status];
+  check(refused.every((status) => status === 401), "the usage job refuses a wrong secret of any length (401)", refused);
   const report = await cron(CRON_SECRET);
   check(report.status === 200, "the usage job runs with the right one (200)", report.status);
 

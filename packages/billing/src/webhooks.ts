@@ -51,6 +51,12 @@ function isResourceMissing(err: unknown): boolean {
   return e.statusCode === 404 && e.code === "resource_missing";
 }
 
+/** The same answer from Stripe's v2 API, which serves the full thin events and has its own error codes. */
+function isEventGone(err: unknown): boolean {
+  const e = err as { statusCode?: number; code?: string };
+  return e.statusCode === 404 && e.code === "not_found";
+}
+
 function objectId(event: Stripe.Event): string | null {
   const obj = event.data.object as { id?: unknown };
   return typeof obj.id === "string" ? obj.id : null;
@@ -207,12 +213,25 @@ export async function processEventNotification(
 
   const about = { source: "webhook", eventId: id, eventType: type } as const;
   try {
-    const event = await notification.fetchEvent();
+    const event = await notification.fetchEvent().catch((err: unknown) => {
+      if (isEventGone(err)) return err as Error;
+      throw err;
+    });
+    if (event instanceof Error) {
+      // Stripe keeps events for 30 days. Retrying cannot bring this one back.
+      await markProcessed(ctx, id, "ignored", "resource_missing");
+      notify(ctx, event, about);
+      return "ignored";
+    }
     // Another app's meter is no concern of this app. Checked first, because its
     // errors beyond the samples would count as this app's.
     if (related && !namesOwnEvent(ctx.config.app, event.data)) {
-      const meter = await ctx.stripe.billing.meters.retrieve(related);
-      if (meter.event_name !== ctx.config.overage.meterEventName) {
+      // A meter Stripe does not have says nothing about whose errors these are, so they are counted.
+      const meter = await ctx.stripe.billing.meters.retrieve(related).catch((err: unknown) => {
+        if (isResourceMissing(err)) return null;
+        throw err;
+      });
+      if (meter && meter.event_name !== ctx.config.overage.meterEventName) {
         await markProcessed(ctx, id, "ignored", null);
         return "ignored";
       }
@@ -228,12 +247,6 @@ export async function processEventNotification(
     if (note) notify(ctx, new UsageNotBilledError("failed", note), about);
     return ours ? "processed" : "ignored";
   } catch (err) {
-    if ((err as { statusCode?: number }).statusCode === 404) {
-      // Stripe keeps events for 30 days. Retrying cannot bring this one back.
-      await markProcessed(ctx, id, "ignored", "resource_missing");
-      notify(ctx, err, about);
-      return "ignored";
-    }
     await recordFailure(ctx, id, err);
     throw err;
   }

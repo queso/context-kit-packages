@@ -85,7 +85,9 @@ describe("typed errors", () => {
   });
 
   test("the package throws no plain Error of its own", async () => {
-    const files = [...new Bun.Glob("*.ts").scanSync(`${import.meta.dir}/..`)];
+    // Everything that ships: the testing export and the schema too, but not the tests.
+    const files = [...new Bun.Glob("**/*.ts").scanSync(`${import.meta.dir}/..`)].filter((file) => !/^__(tests|live)__\//.test(file));
+    expect(files).toContain("testing/fake-stripe.ts");
     expect(files.length).toBeGreaterThan(10);
     for (const file of files) expect([file, (await Bun.file(`${import.meta.dir}/../${file}`).text()).includes("new Error(")]).toEqual([file, false]);
   });

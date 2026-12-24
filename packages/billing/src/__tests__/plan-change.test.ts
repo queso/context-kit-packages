@@ -195,6 +195,7 @@ describe("changePlan", () => {
     });
 
     test("a customer without a subscription", async () => {
+      fake.putCustomer("cus_1", { subject_id: "100" });
       await ctx.db.insert(billingCustomer).values({ subjectId: "100", stripeCustomerId: "cus_1", livemode: false });
       await expectRefused({ subjectId: "100", plan: "team", unitsUsed: 0 }, "no_active_subscription");
     });

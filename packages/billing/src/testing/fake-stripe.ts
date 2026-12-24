@@ -1,6 +1,7 @@
 import Stripe from "stripe";
 import { APP_KEY } from "../ownership.js";
 import { createStripeClient } from "../stripe-client.js";
+import { BillingError } from "../errors.js";
 import type { BillingConfig } from "../types.js";
 import customerFixture from "./fixtures/customer.json";
 import subscriptionFixture from "./fixtures/subscription.json";
@@ -28,11 +29,15 @@ function clone<T>(v: T): T {
   return JSON.parse(JSON.stringify(v)) as T;
 }
 
+/** Keys that would reach an object's prototype instead of the object. */
+const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 /** Parses Stripe's `a[b][0][c]=x` form encoding into nested objects and arrays. */
 export function parseStripeForm(body: string): Json {
   const out: Json = {};
   for (const [rawKey, value] of new URLSearchParams(body)) {
     const parts = rawKey.split(/\[|\]\[|\]/).filter((p) => p !== "");
+    if (parts.some((part) => UNSAFE_KEYS.has(part))) throw new BillingError(`fake stripe: refused form key ${rawKey}`);
     let node: Record<string, unknown> | unknown[] = out;
     parts.forEach((part, i) => {
       const last = i === parts.length - 1;
@@ -274,7 +279,7 @@ export class FakeStripe {
     const periodEnd = spec.periodEnd ?? 1_769_904_000; // 2026-02-01T00:00:00Z
     const items = spec.priceIds.map((priceId, i) => {
       const price = this.prices.get(priceId);
-      if (!price) throw new Error(`fake stripe: unknown price ${priceId}`);
+      if (!price) throw new BillingError(`fake stripe: unknown price ${priceId}`);
       const base = clone((subscriptionFixture as Json & { items: { data: Json[] } }).items.data[0]!);
       return {
         ...base,
@@ -347,7 +352,7 @@ export class FakeStripe {
   /** Simulate the customer finishing Checkout: the session completes with a subscription. */
   completeCheckoutSession(sessionId: string, subscriptionId: string): void {
     const cs = this.checkoutSessions.get(sessionId);
-    if (!cs) throw new Error(`fake stripe: unknown checkout session ${sessionId}`);
+    if (!cs) throw new BillingError(`fake stripe: unknown checkout session ${sessionId}`);
     Object.assign(cs, { status: "complete", payment_status: "paid", subscription: subscriptionId });
   }
 
@@ -356,6 +361,18 @@ export class FakeStripe {
     Object.assign(configuration, { id, metadata, is_default: false, active: true, ...overrides });
     this.portalConfigurations.set(id, configuration);
     return configuration;
+  }
+
+  /**
+   * Whether a list filtered by this customer is refused: it was deleted, or
+   * nothing ever named it. One that a `put*` object names counts as existing, so
+   * a test need not put the customer as well.
+   */
+  private isUnknownCustomer(id: unknown): boolean {
+    if (id === undefined) return false;
+    const customer = this.customers.get(String(id));
+    if (customer) return customer.deleted === true;
+    return ![this.subscriptions, this.checkoutSessions, this.invoices].some((objects) => [...objects.values()].some((o) => o.customer === id));
   }
 
   /** A deleted customer can still be retrieved, as a stub, but not used in a list filter. */
@@ -481,11 +498,12 @@ export class FakeStripe {
     if (method === "POST" && (m = path.match(/^\/v1\/customers\/([^/]+)$/))) {
       const c = this.customers.get(m[1]!);
       if (!c) return notFound("customer", m[1]!);
-      if (params.metadata) c.metadata = { ...(c.metadata as Json), ...(params.metadata as Json) };
+      mergeMetadata(c, params.metadata);
       for (const k of ["name", "email"]) if (params[k] !== undefined) c[k] = params[k];
       return [200, c];
     }
     if (method === "GET" && path === "/v1/checkout/sessions") {
+      if (this.isUnknownCustomer(params.customer)) return unknownCustomer(params.customer);
       const data = [...this.checkoutSessions.values()].filter(
         (cs) => (!params.customer || cs.customer === params.customer) && (!params.status || cs.status === params.status)
       );
@@ -602,8 +620,7 @@ export class FakeStripe {
       return lines ? [200, paginate(lines, params, path)] : notFound("invoice", m[1]!);
     }
     if (method === "GET" && path === "/v1/subscriptions") {
-      // A missing object named in a parameter, unlike one named in the path, is a 400.
-      if (this.customers.get(String(params.customer))?.deleted) return [400, notFound("customer", String(params.customer))[1]];
+      if (this.isUnknownCustomer(params.customer)) return unknownCustomer(params.customer);
       const data = [...this.subscriptions.values()]
         .filter((s) => !params.customer || s.customer === params.customer)
         .filter((s) =>
@@ -624,6 +641,7 @@ export class FakeStripe {
       return [200, paginate(data, params, path)];
     }
     if (method === "GET" && path === "/v1/invoiceitems") {
+      if (this.isUnknownCustomer(params.customer)) return unknownCustomer(params.customer);
       const since = Number((params.created as Json | undefined)?.gte ?? 0);
       const expand = ((params.expand as string[] | undefined) ?? []).includes("data.pricing.price_details.price");
       const data = this.invoiceItems
@@ -637,6 +655,7 @@ export class FakeStripe {
       return [200, paginate(data, params, path)];
     }
     if (method === "GET" && path === "/v1/invoices") {
+      if (this.isUnknownCustomer(params.customer)) return unknownCustomer(params.customer);
       // Stripe lists newest first.
       const data = [...this.invoices.values()]
         .filter(
@@ -751,8 +770,9 @@ export class FakeStripe {
         ? this.portalConfigurations.get(id)
         : this.putPortalConfiguration(nextId("bpc"), (params.metadata as Record<string, string>) ?? {});
       if (!configuration) return notFound("configuration", id!);
-      const { metadata: _metadata, ...changes } = params;
+      const { metadata, ...changes } = params;
       mergeForm(configuration, changes);
+      mergeMetadata(configuration, metadata);
       return [200, configuration];
     }
     if (method === "POST" && path === "/v1/billing_portal/sessions") {
@@ -775,6 +795,13 @@ function mergeForm(target: Json, changes: Json): void {
     if (typeof value === "object" && value !== null && !Array.isArray(value)) mergeForm((target[key] ??= {}) as Json, value as Json);
     else target[key] = value === "true" ? true : value === "false" ? false : value;
   }
+}
+
+/** Updates metadata as Stripe does: the keys sent are set, an empty value removes one, and an empty string removes all. */
+function mergeMetadata(target: Json, changes: unknown): void {
+  if (changes === undefined) return;
+  const merged = changes === "" ? {} : { ...(target.metadata as Json), ...(changes as Json) };
+  target.metadata = Object.fromEntries(Object.entries(merged).filter(([, value]) => value !== ""));
 }
 
 /** Stripe's page size: `limit` (1..100) or 10 when omitted. */
@@ -800,6 +827,11 @@ function json(status: number, body: Json): Response {
     status,
     headers: { "content-type": "application/json", "request-id": "req_fake" },
   });
+}
+
+/** A missing object named in a parameter, unlike one named in the path, is a 400. */
+function unknownCustomer(id: unknown): [number, Json] {
+  return [400, notFound("customer", String(id))[1]];
 }
 
 function notFound(kind: string, id: string): [number, Json] {

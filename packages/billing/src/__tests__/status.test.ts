@@ -55,6 +55,12 @@ describe("getBillingStatus", () => {
     expect(fake.requests).toHaveLength(0);
   });
 
+  test("in the month a plan starts, the allowance is its share of the month and includedUnits stays the full plan", async () => {
+    // 16 of 31 days of 250 units: 129.03, rounded down.
+    await store({ planHistory: [{ plan: "pro", from: "2026-01-16T00:00:00.000Z" }] });
+    expect(await getBillingStatus(ctx, "1")).toMatchObject({ plan: "pro", includedUnits: 250, allowance: 129 });
+  });
+
   test("a subscription set to cancel keeps its plan and says when it ends", async () => {
     await store({ cancelAt: END });
     expect(await getBillingStatus(ctx, "1")).toMatchObject({ plan: "pro", status: "active", cancelAt: END });

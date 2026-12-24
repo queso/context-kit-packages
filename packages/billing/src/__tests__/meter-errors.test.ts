@@ -287,6 +287,24 @@ describe("meter error events", () => {
     expect(await eventRow("evt_gone")).toMatchObject({ processedAt: NOW, lastError: "resource_missing" });
   });
 
+  test("a meter Stripe does not have is not an event it no longer has: the errors are still counted", async () => {
+    // No meter "mtr_1" in the fake, and no sample that names this app.
+    const samples = [{ message: "x", request: { identifier: "other:run_1" } }];
+    const res = await post(meterErrorEvent("v1.billing.meter.error_report_triggered", "evt_1", [{ code: "archived_meter", count: 40, samples }]));
+    expect(await res.json()).toEqual({ received: true, outcome: "processed" });
+    expect(await eventRow("evt_1")).toMatchObject({ processedAt: NOW, lastError: "39 of 40 meter errors match no usage row (archived_meter: 39)" });
+  });
+
+  test.each([
+    ["the event", /^\/v2\/core\/events\//],
+    ["the meter", /^\/v1\/billing\/meters\//],
+  ])("a 404 for %s that does not say it is missing is retried", async (_name, path) => {
+    fake.failNext((r) => path.test(r.path), 404, 1, { error: { type: "invalid_request_error", message: "Unrecognized request URL" } });
+    const event = meterErrorEvent("v1.billing.meter.error_report_triggered", "evt_1", [{ code: "archived_meter", count: 1, samples: [] }]);
+    expect((await post(event)).status).toBe(500);
+    expect((await eventRow("evt_1")).processedAt).toBeNull();
+  });
+
   test("another thin event type is stored and ignored without a call to Stripe", async () => {
     const event = { ...meterErrorEvent("v1.billing.meter.error_report_triggered", "evt_1", []), type: "v1.customer.created" };
     expect(await (await post(event)).json()).toEqual({ received: true, outcome: "ignored" });

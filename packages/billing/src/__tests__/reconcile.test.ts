@@ -409,6 +409,7 @@ describe("reconcile", () => {
 
     test("does not overwrite a mapping that changed after the decision", async () => {
       await seedMove();
+      fake.putCustomer("cus_other");
       const { db } = spyDb(async () => {
         await ctx.db.update(billingCustomer).set({ stripeCustomerId: "cus_other" }).where(eq(billingCustomer.subjectId, "95"));
       });
