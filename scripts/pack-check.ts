@@ -13,7 +13,7 @@
 import { $ } from "bun";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
-import { join, resolve } from "path";
+import { basename, join, resolve } from "path";
 
 const root = resolve(import.meta.dir, "..");
 const tsVersion = process.env.PACK_CHECK_TS_VERSION ?? "7";
@@ -41,6 +41,8 @@ function fail(pkg: string, message: string) {
   failures.push(`${pkg}: ${message}`);
   console.error(`  FAIL ${message}`);
 }
+
+const RELEASES = "https://github.com/queso/context-kit-packages/releases/download/";
 
 // Files every tarball must contain, and the only files outside dist/ it may contain.
 const REQUIRED_FILES = ["package.json", "README.md", "CHANGELOG.md", "LICENSE"];
@@ -102,11 +104,19 @@ for (const { dir, pkg, tarball, files } of targets) {
     }
   }
 
-  // 1b. The README's install line names this version's release tarball.
-  const tarballName = tarball.split("/").pop();
-  const installUrl = `https://github.com/queso/context-kit-packages/releases/download/${dir}-v${pkg.version}/${tarballName}`;
-  if (!readFileSync(join(root, "packages", dir, "README.md"), "utf8").includes(installUrl)) {
-    fail(pkg.name, `README.md does not contain the install URL for this version: ${installUrl}`);
+  // 1b. The README's install command names the release tarballs of this version and of the
+  //     siblings it needs, and no other version's.
+  const readme = readFileSync(join(root, "packages", dir, "README.md"), "utf8");
+  const needed = [pkg.name, ...Object.keys({ ...pkg.dependencies, ...pkg.peerDependencies })];
+  const expectedUrls = needed.flatMap((name) => {
+    const found = packed.get(name);
+    return found ? [`${RELEASES}${found.dir}-v${found.pkg.version}/${basename(found.tarball)}`] : [];
+  });
+  for (const url of expectedUrls) {
+    if (!readme.includes(url)) fail(pkg.name, `README.md does not contain the install URL ${url}`);
+  }
+  for (const [url] of readme.matchAll(/https:\/\/github\.com\/[^\s"')]+\.tgz/g)) {
+    if (!expectedUrls.includes(url)) fail(pkg.name, `README.md contains the outdated install URL ${url}`);
   }
 
   // 2. The packed package.json, which is what the consumer sees.
@@ -137,9 +147,9 @@ for (const { dir, pkg, tarball, files } of targets) {
 
   // 4. Install into an empty project with `bun add`. Sibling @context-kit/* packages
   //    the tarball depends on (as a dependency or a peer) come from their own tarballs,
-  //    because none is on a registry. Bun resolves a peer against the registry even when
-  //    a tarball of it is installed, so the consumer pins each sibling with `overrides`,
-  //    which is what the READMEs tell consumers to do.
+  //    because none is on a registry. Bun looks a required peer up on the registry even
+  //    when a tarball of it is installed, so a sibling peer must be marked optional in
+  //    peerDependenciesMeta until the packages are on npm. This install fails if it is not.
   const consumer = join(out, `consumer-${dir}`);
   await $`rm -rf ${consumer}`.quiet();
   mkdirSync(consumer, { recursive: true });
@@ -159,7 +169,6 @@ for (const { dir, pkg, tarball, files } of targets) {
         name: `pack-check-${dir}`,
         private: true,
         type: "module",
-        ...(Object.keys(siblings).length > 0 ? { overrides: siblings } : {}),
       },
       null,
       2,
@@ -259,7 +268,9 @@ for (const { dir, pkg, tarball, files } of targets) {
       if (line.trim() && current && current.length > 0 && !/^\S/.test(line)) current[current.length - 1] += `\n${line}`;
       continue;
     }
-    current = line.startsWith("types-check.ts") || line.startsWith(`node_modules/${pkg.name}/`) ? ours : theirs;
+    // Only an error inside another package's files is theirs. Anything else, such as an
+    // invalid compiler option in tsconfig.json, means the check itself did not run properly.
+    current = line.startsWith("node_modules/") && !line.startsWith(`node_modules/${pkg.name}/`) ? theirs : ours;
     current.push(line);
   }
   if (tsc.exitCode !== 0 && ours.length === 0 && theirs.length === 0) {

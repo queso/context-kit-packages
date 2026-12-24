@@ -158,6 +158,7 @@ jobs:
         env:
           TAG: ${{ steps.tag.outputs.tag }}
           FILE: ${{ steps.pack.outputs.file }}
+          DIR: ${{ steps.tag.outputs.dir }}
           PUBLISHES: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run) }}
         run: |
           tarball="$RUNNER_TEMP/release/$FILE"
@@ -173,7 +174,15 @@ jobs:
             fi
             echo
             echo '```bash'
-            echo "bun add https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$FILE"
+            # auth-ui needs auth, so its line installs both. The auth version is the one it
+            # was built and checked against.
+            if [ "$DIR" = "auth-ui" ]; then
+              auth_version="$(jq -r .version packages/auth/package.json)"
+              echo "bun add https://github.com/$GITHUB_REPOSITORY/releases/download/auth-v$auth_version/context-kit-auth-$auth_version.tgz \\"
+              echo "  https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$FILE"
+            else
+              echo "bun add https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$FILE"
+            fi
             echo '```'
             echo
             echo "| | |"
@@ -216,7 +225,10 @@ jobs:
           TAG: ${{ needs.build.outputs.tag }}
           FILE: ${{ needs.build.outputs.file }}
         run: |
-          gh release create "$TAG" "release/$FILE" \
+          # The tag is <package>-v<x.y.z> with an optional -<prerelease> suffix.
+          flags=()
+          if [[ "$TAG" =~ -v[0-9]+\.[0-9]+\.[0-9]+- ]]; then flags+=(--prerelease); fi
+          gh release create "$TAG" "release/$FILE" "${flags[@]}" \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --title "$TAG" \

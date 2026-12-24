@@ -66,6 +66,64 @@ jobs:
       - name: Pack, install and import each package
         run: bun run pack-check
 
+  consumer-check:
+    name: Install in context-kit (Postgres)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgres:17@sha256:67f41722b7a8cbdb868a44a4995c846eddfdc2973bccb291ce937dce88ad5675
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # The versions context-kit pins, which are newer than this repo's.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.3"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build
+        run: bun run build
+
+      # Installs the auth and auth-ui tarballs into a fresh clone of context-kit, follows
+      # the READMEs and signs in with the runner's Chrome. See scripts/consumer-check.ts.
+      - name: Install the tarballs in a context-kit app and sign in
+        run: bun run consumer-check
+        env:
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+          CONSUMER_CHECK_OUT: ${{ runner.temp }}/consumer-check
+
+      - name: Upload screenshots and the server log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: consumer-check
+          path: |
+            ${{ runner.temp }}/consumer-check/*.png
+            ${{ runner.temp }}/consumer-check/server.log
+          if-no-files-found: ignore
+
   test-postgres:
     name: Package tests (Postgres)
     runs-on: ubuntu-latest
