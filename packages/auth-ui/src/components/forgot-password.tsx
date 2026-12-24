@@ -37,7 +37,7 @@ export function ForgotPassword({ className, classNames }: ForgotPasswordProps) {
   const onSubmit = async (values: ForgotPasswordFormValues) => {
     setNetworkError(null);
     try {
-      await (client as Record<string, Function>).forgetPassword({ email: values.email, redirectTo: "/reset-password" });
+      await (client as Record<string, Function>).requestPasswordReset({ email: values.email, redirectTo: "/reset-password" });
       // Always show success to prevent email enumeration
       setSubmitted(true);
     } catch {
@@ -67,6 +67,7 @@ export function ForgotPassword({ className, classNames }: ForgotPasswordProps) {
       )}
 
       <form
+        method="post"
         onSubmit={handleSubmit(onSubmit)}
         className={classNames?.form}
         noValidate

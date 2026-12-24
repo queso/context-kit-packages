@@ -40,7 +40,7 @@ const mockAuthClient = {
   },
   signOut: mockSignOut,
   useSession: mockUseSession,
-  forgetPassword: mock(() => Promise.resolve({ data: { status: true }, error: null })),
+  requestPasswordReset: mock(() => Promise.resolve({ data: { status: true }, error: null })),
   resetPassword: mock(() => Promise.resolve({ data: { status: true }, error: null })),
 };
 
@@ -55,15 +55,20 @@ mock.module("@context-kit/auth/client", () => ({
 // ---------------------------------------------------------------------------
 
 const mockPush = mock((_url: string) => {});
+const mockRefresh = mock(() => {});
 const mockReplace = mock((_url: string) => {});
 const mockUseRouter = mock(() => ({
   push: mockPush,
   replace: mockReplace,
   back: mock(() => {}),
+  refresh: mockRefresh,
 }));
 const mockUseSearchParams = mock(() => ({ get: mock(() => null) }));
 
 mock.module("next/navigation", () => ({
+  notFound: () => {
+    throw new Error("NEXT_HTTP_ERROR_FALLBACK;404");
+  },
   useRouter: mockUseRouter,
   useSearchParams: mockUseSearchParams,
   usePathname: mock(() => "/"),
@@ -344,6 +349,7 @@ describe("SignIn form submission", () => {
     mockSignInEmail.mockClear();
     mockSignInSocial.mockClear();
     mockPush.mockClear();
+    mockRefresh.mockClear();
     mockSignInEmail.mockResolvedValue({ data: { user: { id: "u1" } }, error: null });
   });
 
@@ -393,19 +399,43 @@ describe("SignIn form submission", () => {
     expect(dest).toBe("/dashboard");
   });
 
-  test("callbackUrl is passed to signIn.email()", async () => {
+  test("does not send a callback to signIn.email(), whose URL check rejects some valid paths", async () => {
     const { SignIn } = await import("../components/sign-in");
     const Wrapper = await getWrapper();
-    render(<SignIn callbackUrl="/home" />, { wrapper: Wrapper });
+    render(<SignIn callbackUrl="/orders?ids=1,2" />, { wrapper: Wrapper });
 
     fillSignIn("user@example.com", "Password1!");
     fireEvent.submit(screen.getByLabelText(/email/i).closest("form")!);
 
     await waitFor(() => {
-      expect(mockSignInEmail).toHaveBeenCalledTimes(1);
+      expect(mockPush).toHaveBeenCalledWith("/orders?ids=1,2");
     });
-    const arg = mockSignInEmail.mock.calls[0]?.[0] as Record<string, unknown> | undefined;
-    expect(arg?.callbackURL ?? arg?.callbackUrl).toBe("/home");
+    // Drops the redirects to the sign-in page that the router cached while signed out.
+    expect(mockRefresh).toHaveBeenCalledTimes(1);
+    expect(mockSignInEmail.mock.calls[0]?.[0] as unknown).toEqual({
+      email: "user@example.com",
+      password: "Password1!",
+    });
+  });
+
+  test.each([
+    [401, /invalid email or password/i],
+    [429, /too many attempts/i],
+    [403, /something went wrong/i],
+    [500, /something went wrong/i],
+  ])("a %d response shows a matching message", async (status, message) => {
+    mockSignInEmail.mockResolvedValue({ data: null, error: { status, message: "from the server" } });
+    const { SignIn } = await import("../components/sign-in");
+    const Wrapper = await getWrapper();
+    render(<SignIn />, { wrapper: Wrapper });
+
+    fillSignIn("user@example.com", "Password1!");
+    fireEvent.submit(screen.getByLabelText(/email/i).closest("form")!);
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toMatch(message);
+    });
+    expect(mockPush).not.toHaveBeenCalled();
   });
 
   test("shows inline error on invalid credentials (API returns error)", async () => {
@@ -524,7 +554,7 @@ describe("SignIn social providers", () => {
       expect(mockSignInSocial).toHaveBeenCalledTimes(1);
     });
     const arg = mockSignInSocial.mock.calls[0]?.[0] as Record<string, unknown> | undefined;
-    expect(arg?.callbackURL ?? arg?.callbackUrl).toBe("/dashboard");
+    expect(arg?.callbackURL).toBe(new URL("/dashboard", window.location.origin).href);
   });
 
   test("multiple providers each render a SocialButton", async () => {

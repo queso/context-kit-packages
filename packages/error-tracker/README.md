@@ -6,7 +6,7 @@ Client-side error tracking for Next.js App Router apps. Captures React render cr
 
 - **Error Boundary** - React component that catches render errors and reports them
 - **Global Error Listeners** - Captures `window.onerror` and `unhandledrejection` events
-- **Fire-and-Forget Reporter** - Non-blocking error reporting with loop prevention, bounded by a 5 second request timeout where the browser supports `AbortSignal.timeout`
+- **Fire-and-Forget Reporter** - Non-blocking error reporting with loop prevention, bounded by a 5 second request timeout where the browser supports `AbortSignal.timeout`. Requests use `keepalive`, so a report sent during navigation or tab close can keep going after the page is gone. Delivery is best-effort: a timeout or a failed retry still loses the report
 - **Server Ingestion** - Route handler that validates, fingerprints, and upserts errors
 - **Drizzle Schema Modules** - One `client_error` table, shipped for SQLite and Postgres, re-exported from your own schema file
 - **Source Map Resolution** - Resolves minified stack traces on the server using build-time source maps
@@ -18,9 +18,13 @@ Client-side error tracking for Next.js App Router apps. Captures React render cr
 
 ## Installation
 
+The first release of this package is still pending. It will attach a tarball to a [GitHub release](https://github.com/queso/context-kit-packages/releases), and the install command will have this form, with the released version in both places:
+
 ```bash
-bun add @context-kit/error-tracker
+bun add https://github.com/queso/context-kit-packages/releases/download/error-tracker-v<version>/context-kit-error-tracker-<version>.tgz
 ```
+
+The package is not on npm, so `bun add @context-kit/error-tracker` does not work.
 
 ### Peer Dependencies
 

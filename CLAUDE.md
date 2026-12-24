@@ -19,7 +19,13 @@ bun --filter @context-kit/error-tracker build # build the error-tracker package
 bun --filter @context-kit/error-tracker test  # run error-tracker tests
 bun --filter @context-kit/billing build       # build the billing package
 bun --filter @context-kit/billing test        # run billing tests (offline; see its README for stripe-mock, Postgres and live Stripe)
+bun run pack-check                            # after build: pack each package, install it into an empty project, import every export, typecheck with TypeScript 7
+bun run consumer-check                        # after build, needs DATABASE_URL (Postgres) and Chrome: install auth and auth-ui into a fresh context-kit clone and sign in
 ```
+
+`scripts/consumer-check.ts` applies the setup steps from the auth and auth-ui READMEs and fails if a README no longer contains a step, so change both together.
+
+Releases are tarballs attached to GitHub releases, cut by pushing a `<package>-v<version>` tag. Steps are in `docs/releasing.md`.
 
 ## Architecture
 
@@ -32,8 +38,8 @@ bun --filter @context-kit/billing test        # run billing tests (offline; see 
 
 | Package | Path | Status |
 |---------|------|--------|
-| `@context-kit/auth` | `packages/auth` | 0.2.0 — Better Auth + Drizzle |
-| `@context-kit/auth-ui` | `packages/auth-ui` | 0.1.0 — Auth UI components for Next.js App Router |
+| `@context-kit/auth` | `packages/auth` | 0.3.0 — Better Auth + Drizzle, with a `context-kit-auth create-user` command |
+| `@context-kit/auth-ui` | `packages/auth-ui` | 0.2.0 — Auth UI components for Next.js App Router |
 | `@context-kit/error-tracker` | `packages/error-tracker` | 0.1.0 — Client-side error tracking with a self-hosted ingestion and query API, source map resolution and a CLI, stored in the app's own database via Drizzle |
 | `@context-kit/billing` | `packages/billing` | 0.1.0 (unreleased) — Stripe subscriptions, metered overage, webhooks and plan gating on Postgres via Drizzle |
 

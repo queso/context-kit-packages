@@ -5,6 +5,7 @@ export default defineConfig({
     "src/index.ts",
     "src/client.ts",
     "src/middleware.ts",
+    "src/cli.ts",
     "src/schema/sqlite.ts",
     "src/schema/postgres.ts",
   ],

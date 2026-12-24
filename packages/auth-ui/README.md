@@ -5,68 +5,106 @@ Pre-built authentication UI components for Next.js App Router, powered by [Bette
 ## Installation
 
 ```bash
-bun add @context-kit/auth-ui
-# or
-pnpm add @context-kit/auth-ui
-# or
-npm install @context-kit/auth-ui
+bun add https://github.com/queso/context-kit-packages/releases/download/auth-v0.3.0/context-kit-auth-0.3.0.tgz \
+  https://github.com/queso/context-kit-packages/releases/download/auth-ui-v0.2.0/context-kit-auth-ui-0.2.0.tgz
 ```
+
+Each release attaches a tarball to a [GitHub release](https://github.com/queso/context-kit-packages/releases). The packages are not on npm yet, so `bun add @context-kit/auth-ui` does not work. To install a different version, change both version numbers in each URL.
 
 ### Peer Dependencies
 
 - `react` >= 18
 - `next` >= 14
-- `@context-kit/auth` >= 0.1.0
+- `react-dom` >= 18
+- `@context-kit/auth` ^0.3.0. It is required. `package.json` marks it optional only because Bun would otherwise look it up on npm, where it does not exist yet, and fail the install.
 
 ## Quick Start
 
+Set up [`@context-kit/auth`](https://github.com/queso/context-kit-packages/tree/main/packages/auth#quick-start) first: the auth instance, the route handler, the schema and the middleware. The steps below are for an app made from [context-kit](https://github.com/queso/context-kit), which has Tailwind CSS v4 and shadcn/ui.
+
 ### 1. Add the AuthProvider
 
-Wrap your application with `AuthProvider` in your root layout:
+In `app/layout.tsx`, import the provider and wrap the children:
 
 ```tsx
-// app/layout.tsx
-import { AuthProvider } from "@context-kit/auth-ui/client";
+import { AuthProvider } from "@context-kit/auth-ui/client"
+```
 
-export default function RootLayout({ children }: { children: React.ReactNode }) {
-  return (
-    <html lang="en">
-      <body>
-        <AuthProvider baseURL="/api/auth">
-          {children}
-        </AuthProvider>
-      </body>
-    </html>
-  );
+```tsx
+<Providers>
+  <AuthProvider disableSignUp disablePasswordReset>
+    {children}
+  </AuthProvider>
+</Providers>
+```
+
+| Prop | Default | Description |
+|------|---------|-------------|
+| `baseURL` | `/api/auth` on the same origin | Where the auth routes are, as a path or an absolute URL |
+| `disableSignUp` | `false` | Set it when the server has `createAuth({ disableSignUp: true })`. The sign-in form has no sign-up link, `SignUp` renders nothing, and `SignUpPage` is a 404 |
+| `disablePasswordReset` | `false` | Set it when the server has no `sendResetPasswordEmail`. The sign-in form has no "Forgot your password?" link, and `ForgotPasswordPage` and `ResetPasswordPage` are a 404 |
+
+`disableSignUp` here only changes what is shown. The option on `createAuth` is what makes the server refuse.
+
+### 2. Let Tailwind see the package
+
+Tailwind v4 skips `node_modules`. Add this below the imports in `app/globals.css`:
+
+```css
+@source "../node_modules/@context-kit/auth-ui/dist";
+```
+
+Without it, any class that your own code does not also use has no CSS, and the form is partly unstyled.
+
+### 3. Allow Next.js's inline scripts
+
+context-kit's Content Security Policy blocks the inline scripts Next.js puts in every page, and then no client component works, including the sign-in form. [Step 4 of the auth setup](https://github.com/queso/context-kit-packages/tree/main/packages/auth#4-protect-routes-and-allow-nextjss-scripts) fixes that with a nonce per request. Do it before you try the sign-in page.
+
+### 4. Scaffold the auth pages
+
+```bash
+bun run auth-ui init --no-sign-up --no-password-reset
+```
+
+This writes `sign-in`, `profile`, `profile/password` and `profile/sessions` under `app/`. Without the two flags it also writes `sign-up`, `forgot-password` and `reset-password`. Each file is one line, for example `app/sign-in/page.tsx`:
+
+```tsx
+export { SignInPage as default } from "@context-kit/auth-ui"
+```
+
+After signing in, the user goes to the path in the page's `?callbackUrl=`, which the auth middleware sets. Only paths on the same site are followed. If the parameter is missing, the user goes to the `callbackUrl` prop (default `/`):
+
+```tsx
+import { SignInPage } from "@context-kit/auth-ui"
+
+export default function Page() {
+  return <SignInPage callbackUrl="/dashboard" />
 }
 ```
 
-### 2. Scaffold auth routes with the CLI
+### 5. Add a way to sign out
 
-The fastest way to set up routes:
-
-```bash
-npx @context-kit/auth-ui init
-```
-
-This generates page files under your `app/` directory for sign-in, sign-up, forgot-password, reset-password, profile, change-password, and session management.
-
-**With options:**
-
-```bash
-npx @context-kit/auth-ui init --path "(auth)" --providers google,github
-```
-
-### 3. Or use AuthRouter for a single catch-all route
-
-Instead of individual route files, use the `AuthRouter` component in a catch-all route:
+`UserButton` shows the signed-in user and a menu with a sign-out item. It renders nothing when signed out. The menu opens to the left, so put it at the right edge of your header:
 
 ```tsx
-// app/auth/[...authPath]/page.tsx
-import { AuthRouter } from "@context-kit/auth-ui";
+import { UserButton } from "@context-kit/auth-ui"
 
-export default function AuthPage({ params }: { params: { authPath: string[] } }) {
-  return <AuthRouter params={params} />;
+<header className="flex justify-end p-4">
+  <UserButton />
+</header>
+```
+
+It goes to `/sign-in` after signing out. Change that with `afterSignOutUrl`, or pass `onSignOut` from a client component to handle it yourself.
+
+### Alternative: one catch-all route
+
+Instead of a file per page, `AuthRouter` serves all of them from `app/[...authPath]/page.tsx`. Your own routes take precedence over it, but it also catches every unknown URL and shows its own "Page not found" with status 200, so prefer the separate files in an app with other pages:
+
+```tsx
+import { AuthRouter } from "@context-kit/auth-ui"
+
+export default async function AuthPage({ params }: { params: Promise<{ authPath: string[] }> }) {
+  return <AuthRouter params={await params} />
 }
 ```
 
@@ -105,7 +143,7 @@ Default path mapping:
 
 | Component | Description |
 |-----------|-------------|
-| `UserButton` | Avatar dropdown with profile link and sign-out |
+| `UserButton` | Avatar dropdown with profile link and sign-out. Props: `profileUrl`, `afterSignOutUrl`, `onSignOut` |
 | `AuthGuard` | Wraps protected content; redirects unauthenticated users |
 | `SocialButton` | OAuth sign-in button with provider icon |
 | `AuthRouter` | Catch-all route that maps paths to page components |
@@ -126,7 +164,7 @@ Pre-wrapped versions of each form in a centered layout. Useful for standalone pa
 Import hooks from the client entry point:
 
 ```tsx
-import { useAuth, useSession } from "@context-kit/auth-ui/client";
+import { useAuth, useSession } from "@context-kit/auth-ui/client"
 ```
 
 ## Social OAuth Providers
@@ -141,16 +179,18 @@ Supported providers with built-in icons: Google, GitHub, Apple, Microsoft, Disco
 
 ## Styling
 
-Components use [Tailwind CSS](https://tailwindcss.com/) utility classes and are designed to work with shadcn/ui-style CSS variables (`--primary`, `--border`, `--destructive`, etc.). Each component accepts `className` and `classNames` props for targeted overrides.
+Components use [Tailwind CSS](https://tailwindcss.com/) utility classes and take their colors from shadcn/ui CSS variables (`--primary`, `--border`, `--destructive`, etc.), so they follow your theme and its `.dark` variant. Tailwind has to scan the package: see [step 2](#2-let-tailwind-see-the-package). Each component accepts `className` and `classNames` props for targeted overrides.
 
 ## CLI Reference
 
 ```
-npx @context-kit/auth-ui init [options]
+bun run auth-ui init [options]
 
 Options:
   --path <group>       Route group path (e.g. "(auth)")
   --providers <list>   Comma-separated OAuth providers (e.g. "google,github")
+  --no-sign-up         Skip the sign-up page
+  --no-password-reset  Skip the forgot-password and reset-password pages
   --force              Overwrite existing files
   --help, -h           Show help
 ```
