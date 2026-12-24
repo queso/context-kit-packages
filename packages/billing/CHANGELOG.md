@@ -22,4 +22,5 @@ First release.
 - Hosted Checkout (anchored to the 1st of the month, UTC), success-page fulfilment (`completeCheckout`) and Customer Portal sessions
 - `previewPlanChange` and `changePlan`: prorated upgrades and downgrades that apply at once and touch only the licensed item, with `PlanChangeError` for a change that is refused
 - `bootstrapCatalog` to create the meter, products, prices and a Customer Portal configuration, all found again on a re-run. The portal offers payment method updates, invoices and cancellation at period end; `createPortalSession` uses it and throws when it is missing
+- README guide "Adding billing to a Next.js app", with code that CI builds and runs in `e2e/billing-app`
 - Offline tests (fake Stripe on Stripe's fixtures, PGlite), a stripe-mock request-shape suite, Postgres concurrency tests, and a live sandbox suite that runs when `STRIPE_TEST_SECRET_KEY` is set

@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 // Installs the packed billing tarball into a Next.js app shaped like oktomerge (Next 16.4.6,
 // TypeScript 7.0.x, drizzle-orm 0.45.3, one db/schema.ts), generates and applies the migration,
-// typechecks and builds the app, and calls it over HTTP. Run after `bun run build`.
+// typechecks and builds the app, records usage and calls it over HTTP. Run after `bun run build`.
 //
 //   DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres bun run consumer-check:billing
 //
@@ -11,7 +11,8 @@
 //   CONSUMER_CHECK_OUT     keep the app, tarball and server log here instead of a temp dir
 //   CONSUMER_CHECK_BUN     bun binary for the app's commands (default: bun from PATH)
 //
-// The app is e2e/billing-app. No request reaches Stripe: the keys below are placeholders.
+// The app is e2e/billing-app. The README's adoption guide shows its files, and this check fails when
+// the README no longer contains one of them, so change both together. No request reaches Stripe: the keys below are placeholders.
 
 import { $, SQL } from "bun";
 import { createHmac } from "crypto";
@@ -29,6 +30,18 @@ const app = join(out, "app");
 const tarballs = join(out, "tarballs");
 
 const BILLING_TABLES = ["billing_customer", "billing_subscription", "billing_usage_report", "billing_webhook_event"];
+const GUIDE_FILES = [
+  "lib/billing.ts",
+  "lib/usage.ts",
+  "scripts/stripe-bootstrap.ts",
+  "app/api/billing/webhook/route.ts",
+  "app/api/cron/billing-usage/route.ts",
+  "app/billing/actions.ts",
+  "app/billing/[accountId]/page.tsx",
+  "app/billing/[accountId]/change/page.tsx",
+  "app/billing/[accountId]/success/page.tsx",
+];
+const CRON_SECRET = "consumer_check_cron";
 const WEBHOOK_SECRET = "whsec_consumer_check";
 const METER_ERROR_SECRET = "whsec_consumer_check_meter_errors";
 
@@ -73,7 +86,18 @@ const serverEnv = {
   STRIPE_SECRET_KEY: "rk_test_consumer_check_placeholder",
   STRIPE_WEBHOOK_SECRET: WEBHOOK_SECRET,
   STRIPE_METER_ERROR_WEBHOOK_SECRET: METER_ERROR_SECRET,
+  CRON_SECRET,
+  SITE_URL: origin,
 };
+
+function checkGuide() {
+  console.log("\n== README guide");
+  const readme = readFileSync(join(root, "packages", "billing", "README.md"), "utf8");
+  for (const file of GUIDE_FILES) {
+    const code = readFileSync(join(root, "e2e", "billing-app", file), "utf8");
+    check(readme.includes(`\n${code}\`\`\``), `the README shows ${file} as it is in e2e/billing-app`);
+  }
+}
 
 async function packAndInstall() {
   console.log("\n== Install into e2e/billing-app");
@@ -111,7 +135,7 @@ async function migrate(sql: SQL) {
   const created = [...readFileSync(join(app, "db", "migrations", files[0]!), "utf8").matchAll(/CREATE TABLE "([^"]+)"/g)]
     .map((match) => match[1]!)
     .sort();
-  check(created.join() === ["accounts", ...BILLING_TABLES].join(), `it creates the app's table and ${BILLING_TABLES.join(", ")}`, created);
+  check(created.join() === ["accounts", ...BILLING_TABLES, "usage_records"].join(), `it creates the app's tables and ${BILLING_TABLES.join(", ")}`, created);
   await $`${bun} run db:migrate`.cwd(app).env(env).quiet();
   const tables = await sql`select table_name from information_schema.tables where table_schema = 'public' and table_name like 'billing_%' order by 1`;
   check(tables.map((row: { table_name: string }) => row.table_name).join() === BILLING_TABLES.join(), "drizzle-kit migrate applies it");
@@ -139,12 +163,12 @@ async function startServer(): Promise<Bun.Subprocess> {
   });
   for (let attempt = 0; attempt < 120; attempt++) {
     if (server.exitCode !== null) break;
-    const response = await fetch(`${origin}/billing`, { signal: AbortSignal.timeout(5_000) }).catch(() => null);
+    const response = await fetch(`${origin}/billing/1`, { signal: AbortSignal.timeout(5_000) }).catch(() => null);
     if (response?.ok) return server;
     await Bun.sleep(500);
   }
   server.kill();
-  throw new Error("next start did not answer /billing");
+  throw new Error("next start did not answer /billing/1");
 }
 
 function postEvent(event: Record<string, unknown>, secret: string): Promise<Response> {
@@ -159,8 +183,39 @@ function postEvent(event: Record<string, unknown>, secret: string): Promise<Resp
   });
 }
 
+/** An account on Pro, as the webhook would have stored it. */
+async function seed(sql: SQL) {
+  const start = new Date(Date.now() - 86_400_000);
+  const end = new Date(Date.now() + 20 * 86_400_000);
+  await sql`insert into accounts (id, login) values (1, 'octo')`;
+  await sql`insert into billing_customer (subject_id, stripe_customer_id, livemode) values ('1', 'cus_consumer_check', false)`;
+  await sql`
+    insert into billing_subscription
+      (stripe_subscription_id, subject_id, stripe_customer_id, status, plan_key, current_period_start, current_period_end, livemode, synced_at)
+    values ('sub_consumer_check', '1', 'cus_consumer_check', 'active', 'pro', ${start}, ${end}, false, now())`;
+}
+
+async function checkUsage(sql: SQL) {
+  console.log("\n== Usage");
+  await $`${bun} scripts/record-usage.ts`.cwd(app).env(serverEnv).quiet();
+  const rows = await sql`select source_id, value::int as value, status from billing_usage_report order by 1`;
+  // Pro includes 250: the first run stays inside it, the second passes it by 20, and its repeat adds nothing.
+  const got = rows.map((row: { source_id: string; value: number; status: string }) => `${row.source_id} ${row.value} ${row.status}`);
+  check(got.join() === "run_1 0 skipped,run_2 20 pending", "240 and 30 credits on Pro enqueue 20 credits of overage, once", got);
+}
+
 async function checkHttp(sql: SQL) {
   console.log("\n== HTTP");
+  const page = await (await fetch(`${origin}/billing/1`)).text();
+  const text = page.replace(/<!-- -->/g, "");
+  check(text.includes("Plan: pro, 250 credits a month"), "the billing page shows the stored plan", text.slice(0, 2000));
+  // Nothing is enqueued yet, so the reporter has nothing to send to Stripe.
+  const cron = (secret: string) =>
+    fetch(`${origin}/api/cron/billing-usage`, { headers: { authorization: `Bearer ${secret}` }, signal: AbortSignal.timeout(15_000) });
+  check((await cron("wrong")).status === 401, "the usage job refuses a wrong secret (401)");
+  const report = await cron(CRON_SECRET);
+  check(report.status === 200, "the usage job runs with the right one (200)", report.status);
+
   // An event type the package does not act on: it is verified and stored, and Stripe is not called.
   const event = { id: "evt_consumer_check", object: "event", type: "customer.created", data: { object: { id: "cus_1", object: "customer" } } };
   const forged = await postEvent(event, "whsec_someone_else");
@@ -184,11 +239,14 @@ let server: Bun.Subprocess | undefined;
 let failure: unknown;
 try {
   await admin.unsafe(`create database ${database}`);
+  checkGuide();
   await packAndInstall();
   await migrate(sql);
+  await seed(sql);
   await buildApp();
   server = await startServer();
   await checkHttp(sql);
+  await checkUsage(sql);
 } catch (error) {
   failure = error;
 } finally {

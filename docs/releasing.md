@@ -73,7 +73,7 @@ Nothing is published to npm. The workflow is `.github/workflows/release.yml`, an
 
 The files it adds to the app are in `e2e/context-kit`. The `consumer-check` workflow artifact has screenshots of the sign-in page and the server log.
 
-`scripts/consumer-check-billing.ts` does the same for billing with the app in `e2e/billing-app`, which has the versions and layout of the first app to use it: Next.js 16.4.6, TypeScript 7.0, drizzle-orm 0.45.3 and one `db/schema.ts`. It installs the tarball, checks that one copy of drizzle-orm is installed, generates and applies the migration, builds and typechecks the app without any Stripe variables, and posts a forged and a signed webhook event to the running app. It never calls Stripe.
+`scripts/consumer-check-billing.ts` does the same for billing with the app in `e2e/billing-app`, which has the versions and layout of the first app to use it: Next.js 16.4.6, TypeScript 7.0, drizzle-orm 0.45.3 and one `db/schema.ts`. The adoption guide in the billing README shows the app's files, and the check fails when they differ, so change both together. It installs the tarball, checks that one copy of drizzle-orm is installed, generates and applies the migration, builds and typechecks the app without any Stripe variables, and posts a forged and a signed webhook event to the running app. It never calls Stripe.
 
 ## Tests in the release build
 
