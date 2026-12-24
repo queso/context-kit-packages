@@ -98,7 +98,7 @@
     },
     "packages/error-tracker": {
       "name": "@context-kit/error-tracker",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "bin": {
         "error-tracker": "./dist/cli.js",
       },
