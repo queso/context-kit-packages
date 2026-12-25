@@ -12,9 +12,10 @@ permissions:
   contents: read
 
 # A new push to a pull request cancels the run it replaces. Every push to main gets a
-# group of its own, because GitHub drops the older of two runs waiting in one group.
+# group of its own, because GitHub drops the older of two runs waiting in one group. So does
+# every run while the Stripe sandbox job is enabled: cancelling it would skip its cleanup.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: ci-${{ github.event_name == 'pull_request' && vars.STRIPE_LIVE_ENABLED != 'true' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:

@@ -33,7 +33,7 @@ case "${1:-}" in
   wait)
     # Over TCP: the image first runs a temporary server that listens only on the Unix
     # socket, and pg_isready without -h would report that one as ready.
-    for _ in $(seq 1 480); do
+    while [ "$SECONDS" -lt 120 ]; do
       if docker exec "$name" pg_isready --quiet -h 127.0.0.1 -U postgres 2>/dev/null; then exit 0; fi
       # Stop early when `docker run` failed or the container has exited.
       if [ -e "$failed" ] || [ "$(docker inspect -f '{{.State.Status}}' "$name" 2>/dev/null)" = exited ]; then break; fi
