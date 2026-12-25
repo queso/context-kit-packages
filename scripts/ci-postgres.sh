@@ -17,24 +17,29 @@ set -euo pipefail
 : "${POSTGRES_IMAGE:?set POSTGRES_IMAGE}"
 name="${POSTGRES_NAME:-ci-postgres}"
 log="${RUNNER_TEMP:-/tmp}/$name.log"
+failed="$log.failed"
 
 case "${1:-}" in
   start)
     # The data is thrown away with the job, so it lives in memory and skips fsync.
     # shellcheck disable=SC2086 # POSTGRES_RUN_ARGS is a list
-    nohup docker run --detach --name "$name" --publish "${POSTGRES_PORT:-5432}:5432" \
-      --env POSTGRES_USER=postgres --env POSTGRES_PASSWORD=postgres --env POSTGRES_DB=postgres \
-      --tmpfs /var/lib/postgresql/data ${POSTGRES_RUN_ARGS:-} \
-      "$POSTGRES_IMAGE" -c fsync=off >"$log" 2>&1 </dev/null &
+    (
+      docker run --detach --name "$name" --publish "127.0.0.1:${POSTGRES_PORT:-5432}:5432" \
+        --env POSTGRES_USER=postgres --env POSTGRES_PASSWORD=postgres --env POSTGRES_DB=postgres \
+        --tmpfs /var/lib/postgresql/data ${POSTGRES_RUN_ARGS:-} \
+        "$POSTGRES_IMAGE" -c fsync=off || touch "$failed"
+    ) >"$log" 2>&1 </dev/null &
     ;;
   wait)
     # Over TCP: the image first runs a temporary server that listens only on the Unix
     # socket, and pg_isready without -h would report that one as ready.
-    for _ in $(seq 1 240); do
+    for _ in $(seq 1 480); do
       if docker exec "$name" pg_isready --quiet -h 127.0.0.1 -U postgres 2>/dev/null; then exit 0; fi
+      # Stop early when `docker run` failed or the container has exited.
+      if [ -e "$failed" ] || [ "$(docker inspect -f '{{.State.Status}}' "$name" 2>/dev/null)" = exited ]; then break; fi
       sleep 0.25
     done
-    echo "::error::Postgres did not accept connections within 60 seconds"
+    echo "::error::Postgres failed to start, or did not accept connections within 120 seconds"
     cat "$log"
     docker logs "$name" || true
     exit 1
