@@ -1,0 +1,153 @@
+import { beforeAll, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import vm from "node:vm";
+
+let script = "";
+beforeAll(() => {
+  const built = Bun.spawnSync(["bunx", "tsc", "-p", "src/__tests__/nakama-tsconfig.json"], {
+    cwd: `${import.meta.dir}/../..`,
+  });
+  if (built.exitCode !== 0) throw new Error(built.stdout.toString());
+  script = readFileSync(`${import.meta.dir}/../../dist/test/nakama.js`, "utf8");
+});
+
+type Answer = (() => { code: number; body: string }) | "throws";
+const answer =
+  (values: Record<string, unknown>): Answer =>
+  () => ({
+    code: 200,
+    body: JSON.stringify({ flags: Object.entries(values).map(([key, value]) => ({ key, value })) }),
+  });
+
+/** One Nakama server: a cache all VMs share, and the poller match. Each vm() is a VM of its pool. */
+function server(first: Answer) {
+  const cache = new Map<string, unknown>();
+  const requests: { url: string; headers: Record<string, string>; timeout: number }[] = [];
+  const logs: string[] = [];
+  const pollers: { id: string; tick: number; ended: boolean }[] = [];
+  const state = { answer: first };
+  const make = () => vm.runInContext(`${script};({ flags, mapFlags, featureFlagsMatch })`, vm.createContext({})) as any;
+  const main = make();
+  const logger = {
+    info: (m: string) => logs.push(m),
+    warn: (m: string, ...a: string[]) => logs.push(m.replace("%s", a[0] ?? "")),
+  };
+  const context = (id: string) => ({ env: { FLAGS_URL: "http://relay", FLAGS_API_KEY: "k" }, matchId: id });
+  const nk: any = {
+    localcacheGet: (k: string, d?: unknown) => (cache.has(k) ? cache.get(k) : d),
+    localcachePut: (k: string, v: unknown) => {
+      if (!["string", "number", "boolean"].includes(typeof v)) throw new TypeError("unsupported value type");
+      cache.set(k, v);
+    },
+    httpRequest: (url: string, _m: string, headers: Record<string, string>, _b: string, timeout: number) => {
+      requests.push({ url, headers, timeout });
+      if (state.answer === "throws") throw new Error("context deadline exceeded");
+      return state.answer();
+    },
+    matchCreate: (name: string) => {
+      expect(name).toBe("feature_flags");
+      const poller = { id: `m${pollers.length}`, tick: 0, ended: false };
+      pollers.push(poller);
+      main.featureFlagsMatch.matchInit(context(poller.id), logger, nk);
+      return poller.id;
+    },
+  };
+  const run = (seconds: number) => {
+    for (let s = 0; s < seconds; s++)
+      for (const p of pollers.filter((p) => !p.ended))
+        p.ended = main.featureFlagsMatch.matchLoop(context(p.id), logger, nk, {}, p.tick++, {}) === null;
+  };
+  return { state, cache, requests, logs, pollers, run, nk, vm: make };
+}
+const good = { "mail-sender": "api", "new-page": true, "map-dunes": false };
+
+test("the first read starts one poller, which reads once within the cold limit", () => {
+  const s = server(answer(good));
+  const { flags } = s.vm();
+  expect(flags.get(s.nk, "mail-sender")).toBe("api");
+  expect(flags.get(s.nk, "new-page")).toBe(true);
+  expect(s.pollers).toHaveLength(1);
+  expect(s.requests).toEqual([
+    {
+      url: "http://relay/ofrep/v1/evaluate/flags",
+      headers: { "Content-Type": "application/json", "X-API-Key": "k" },
+      timeout: 200,
+    },
+  ]);
+});
+
+test("every VM of the pool sees the values, and none asks the relay itself", () => {
+  const s = server(answer(good));
+  s.vm().flags.get(s.nk, "new-page");
+  for (let i = 0; i < 5; i++) expect(s.vm().flags.get(s.nk, "new-page")).toBe(true);
+  expect(s.requests).toHaveLength(1);
+});
+
+const bad: Record<string, Answer> = {
+  "down or slow": "throws",
+  "not JSON": () => ({ code: 200, body: "<html>" }),
+  "wrong shape": () => ({ code: 200, body: '["what"]' }),
+  null: () => ({ code: 200, body: "null" }),
+  "HTTP 500": () => ({ code: 500, body: "{}" }),
+  "HTTP 401": () => ({ code: 401, body: "{}" }),
+  "unknown flag": answer({}),
+  "wrong type or value": answer({ "mail-sender": 7, "new-page": "yes", "map-dunes": "no" }),
+};
+describe("a bad answer", () => {
+  for (const [name, broken] of Object.entries(bad)) {
+    test(`${name}: defaults when cold, last good values after that, and one log line`, () => {
+      const cold = server(broken);
+      const c = cold.vm();
+      expect([
+        c.flags.get(cold.nk, "mail-sender"),
+        c.flags.get(cold.nk, "new-page"),
+        c.mapFlags.get(cold.nk, "map-dunes"),
+      ]).toEqual(["smtp", false, true]);
+
+      const s = server(answer(good));
+      const v = s.vm();
+      v.flags.get(s.nk, "new-page");
+      s.state.answer = broken;
+      s.run(65);
+      expect(s.requests.length).toBe(7);
+      expect([
+        v.flags.get(s.nk, "mail-sender"),
+        v.flags.get(s.nk, "new-page"),
+        v.mapFlags.get(s.nk, "map-dunes"),
+      ]).toEqual(["api", true, false]);
+      expect(s.logs).toHaveLength(1);
+      s.state.answer = answer({ ...good, "new-page": false });
+      s.run(11);
+      expect(v.flags.get(s.nk, "new-page")).toBe(false);
+      expect(s.logs).toHaveLength(2);
+    });
+  }
+});
+
+test("a list built after the script loaded: defaults from the list, and a missing optional flag is not a problem", () => {
+  const s = server(answer({ "mail-sender": "api", "new-page": true }));
+  const { mapFlags } = s.vm();
+  expect(mapFlags.get(s.nk, "map-dunes")).toBe(true);
+  expect(mapFlags.get(s.nk, "map-unfinished")).toBe(false);
+  s.state.answer = answer({ "mail-sender": "api", "new-page": true, "map-unfinished": true, "map-dunes": false });
+  s.run(11);
+  expect(mapFlags.get(s.nk, "map-dunes")).toBe(false);
+  expect(mapFlags.get(s.nk, "map-unfinished")).toBe(true);
+  expect(s.logs).toEqual([]);
+});
+
+test("two pollers started at the same moment: one ends", () => {
+  const s = server(answer(good));
+  s.vm().flags.get(s.nk, "new-page");
+  s.nk.matchCreate("feature_flags");
+  s.run(3);
+  expect(s.pollers.filter((p) => !p.ended)).toHaveLength(1);
+});
+
+test("a poller that cannot start: defaults, no throw", () => {
+  const s = server(answer(good));
+  s.nk.matchCreate = () => {
+    throw new Error("not registered");
+  };
+  expect(s.vm().flags.get(s.nk, "mail-sender")).toBe("smtp");
+});

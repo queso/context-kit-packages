@@ -1,0 +1,74 @@
+import { OFREPApi } from "@openfeature/ofrep-core";
+import { type EvaluationContext, OpenFeature } from "@openfeature/server-sdk";
+import { CachedProvider, type ReadValues } from "./cached-provider.js";
+import { type CheckedList, type FlagList, type FlagValue, isAllowed, valuesIn } from "./core.js";
+
+export type { FlagDefinition, FlagList, FlagValue } from "./core.js";
+
+export interface FlagOptions {
+  /** The relay. Without it every flag has its default and nothing is requested. */
+  url?: string | undefined;
+  apiKey?: string | undefined;
+  /** The longest a request waits for a first value. Default 200. */
+  coldStartMs?: number;
+  /** How often values are read again in the background. Default 10 seconds. */
+  refreshMs?: number;
+  log?: (message: string) => void;
+}
+
+export interface Flags<T extends FlagList> {
+  /** Never rejects. `context` holds what the rules look at, for example `{ tenant }`. */
+  get<K extends keyof T & string>(flag: K, context?: Record<string, string>): Promise<FlagValue<T[K]>>;
+  close(): Promise<void>;
+}
+
+/** The longest one read in the background may take. */
+const BACKGROUND_MS = 2000;
+
+export function createFlags<const T extends FlagList>(list: T & CheckedList<T>, options: FlagOptions = {}): Flags<T> {
+  // OpenFeature keeps its providers on globalThis. The domain is the setup itself, so every copy of
+  // the calling module (Next.js bundles each route alone) finds the provider and cache of the first.
+  const domain = `flags:${options.url ?? ""}:${JSON.stringify(list)}`;
+  if (options.url && !isRegistered(domain)) {
+    OpenFeature.setProvider(
+      domain,
+      new CachedProvider(relay(options.url, options.apiKey), list, {
+        coldStartMs: options.coldStartMs ?? 200,
+        refreshMs: options.refreshMs ?? 10_000,
+        log: options.log ?? ((message) => console.warn(message)),
+      }),
+    );
+  }
+  const client = OpenFeature.getClient(domain);
+  return {
+    async get(flag, context = {}) {
+      const definition = list[flag] as FlagList[string];
+      // Rules need a targeting key on some servers. We never target one user, so it is always the same.
+      const evaluation: EvaluationContext = { targetingKey: "server", ...context };
+      const value =
+        typeof definition.default === "boolean"
+          ? await client.getBooleanValue(flag, definition.default, evaluation)
+          : await client.getStringValue(flag, definition.default, evaluation);
+      return (isAllowed(definition, value) ? value : definition.default) as FlagValue<T[typeof flag]>;
+    },
+    close: () => OpenFeature.getProvider(domain).onClose?.() ?? Promise.resolve(),
+  };
+}
+
+function isRegistered(domain: string): boolean {
+  return OpenFeature.getProvider(domain).metadata.name === "Cached flags";
+}
+
+/** Reads all values in one OFREP request, which any OFREP server answers. */
+function relay(baseUrl: string, apiKey: string | undefined): ReadValues {
+  const api = new OFREPApi(
+    { baseUrl, ...(apiKey ? { headers: [["X-API-Key", apiKey]] as [string, string][] } : {}) },
+    // OFREPApi's own timeout stops counting when the headers arrive. This one covers the body too.
+    ((input, init) => fetch(input, { ...init, signal: AbortSignal.timeout(BACKGROUND_MS) })) as typeof fetch,
+  );
+  return async (context) => {
+    const values = valuesIn((await api.postBulkEvaluateFlags({ context })).value);
+    if (values === undefined) throw new Error("not an OFREP bulk answer");
+    return values;
+  };
+}

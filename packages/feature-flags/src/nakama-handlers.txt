@@ -1,0 +1,22 @@
+// Nakama finds match handlers by their global names, so these are outside the namespace.
+function featureFlagsInit(ctx: nkruntime.Context, logger: nkruntime.Logger, nk: nkruntime.Nakama) {
+  return FeatureFlags.init(ctx, logger, nk)
+}
+function featureFlagsLoop(ctx: nkruntime.Context, logger: nkruntime.Logger, nk: nkruntime.Nakama, dispatcher: nkruntime.MatchDispatcher, tick: number, state: nkruntime.MatchState) {
+  return FeatureFlags.loop(ctx, logger, nk, tick, state)
+}
+function featureFlagsRefuse(ctx: nkruntime.Context, logger: nkruntime.Logger, nk: nkruntime.Nakama, dispatcher: nkruntime.MatchDispatcher, tick: number, state: nkruntime.MatchState) {
+  return { state: state, accept: false }
+}
+function featureFlagsKeep(ctx: nkruntime.Context, logger: nkruntime.Logger, nk: nkruntime.Nakama, dispatcher: nkruntime.MatchDispatcher, tick: number, state: nkruntime.MatchState) {
+  return { state: state }
+}
+const featureFlagsMatch = {
+  matchInit: featureFlagsInit,
+  matchJoinAttempt: featureFlagsRefuse,
+  matchJoin: featureFlagsKeep,
+  matchLeave: featureFlagsKeep,
+  matchLoop: featureFlagsLoop,
+  matchTerminate: featureFlagsKeep,
+  matchSignal: featureFlagsKeep,
+}

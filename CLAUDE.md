@@ -19,6 +19,8 @@ bun --filter @context-kit/error-tracker build # build the error-tracker package
 bun --filter @context-kit/error-tracker test  # run error-tracker tests
 bun --filter @context-kit/billing build       # build the billing package
 bun --filter @context-kit/billing test        # run billing tests (offline; see its README for stripe-mock, Postgres and live Stripe)
+bun --filter @context-kit/feature-flags build # build the feature-flags package, including the Nakama file
+bun --filter @context-kit/feature-flags test  # run feature-flags tests (offline)
 bun run pack-check                            # after build: pack each package, install it into an empty project, import every export, typecheck with TypeScript 7
 bun run consumer-check                        # after build, needs DATABASE_URL (Postgres) and Chrome: install auth and auth-ui into a fresh context-kit clone and sign in
 bun run consumer-check:billing                # after build, needs DATABASE_URL (Postgres) and Node: install billing into e2e/billing-app, migrate, build and call it
@@ -43,6 +45,7 @@ Releases are tarballs attached to GitHub releases, cut by pushing a `<package>-v
 | `@context-kit/auth-ui` | `packages/auth-ui` | 0.2.0 — Auth UI components for Next.js App Router |
 | `@context-kit/error-tracker` | `packages/error-tracker` | 0.2.0 — Browser and server error tracking with a self-hosted ingestion and query API, source map resolution and a CLI, stored in the app's own database via Drizzle |
 | `@context-kit/billing` | `packages/billing` | 0.1.0 — Stripe subscriptions, plan changes, Customer Portal, metered overage, webhooks and plan gating on Postgres via Drizzle |
+| `@context-kit/feature-flags` | `packages/feature-flags` | 0.1.0 — Typed feature flags over OpenFeature and OFREP for Next.js, Hono and Nakama servers |
 
 ## A(i)-Team Integration
 

@@ -1,0 +1,201 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { createFlags } from "../index.js";
+import { type Mode, startRelay } from "./relay.js";
+
+const list = {
+  "mail-sender": { values: ["smtp", "api"], default: "smtp" },
+  "new-page": { default: false },
+} as const;
+const LIMIT = 200;
+const MARGIN = 60; // timers on a busy machine
+const cleanup: (() => void)[] = [];
+afterEach(() => {
+  for (const f of cleanup.splice(0)) f();
+});
+
+function setup(options: { refreshMs?: number; url?: string } = {}) {
+  const relay = startRelay({ "mail-sender": { "tenant-a": "api", "*": "smtp" }, "new-page": true });
+  const problems: string[] = [];
+  const flags = createFlags(list, {
+    url: options.url ?? relay.url,
+    refreshMs: options.refreshMs ?? 60_000,
+    log: (m) => problems.push(m),
+  });
+  cleanup.push(() => {
+    flags.close();
+    relay.stop();
+  });
+  return { relay, flags, problems };
+}
+async function timed<T>(f: () => Promise<T>) {
+  const start = performance.now();
+  return { value: await f(), ms: performance.now() - start };
+}
+const until = async (f: () => Promise<boolean>) => {
+  for (let i = 0; i < 100; i++) {
+    if (await f()) return;
+    await Bun.sleep(20);
+  }
+  throw new Error("did not happen within 2 s");
+};
+
+test("reads the value for each tenant and the on/off flag", async () => {
+  const { flags } = setup();
+  expect(await flags.get("mail-sender", { tenant: "tenant-a" })).toBe("api");
+  expect(await flags.get("mail-sender", { tenant: "tenant-b" })).toBe("smtp");
+  expect(await flags.get("new-page")).toBe(true);
+});
+
+describe("cold start: the default from the code, within the limit, and no second wait", () => {
+  for (const mode of ["hang", "hang-after-headers", "html", "not-json", "wrong-shape", "500", "401"] as Mode[]) {
+    test(mode, async () => {
+      const { relay, flags } = setup();
+      relay.state.mode = mode;
+      const first = await timed(() => flags.get("mail-sender", { tenant: "tenant-a" }));
+      expect(first.value).toBe("smtp");
+      expect(first.ms).toBeLessThan(LIMIT + MARGIN);
+      for (const read of [
+        () => flags.get("mail-sender", { tenant: "tenant-a" }),
+        () => flags.get("new-page"), // another flag, another context
+        () => flags.get("mail-sender", { tenant: "never-seen" }),
+      ] as (() => Promise<unknown>)[])
+        expect((await timed(read)).ms).toBeLessThan(5);
+    });
+  }
+  test("relay down (connection refused)", async () => {
+    const { flags } = setup({ url: "http://127.0.0.1:1" });
+    const first = await timed(() => flags.get("mail-sender", { tenant: "tenant-a" }));
+    expect(first.value).toBe("smtp");
+    expect(first.ms).toBeLessThan(LIMIT + MARGIN);
+    expect((await timed(() => flags.get("new-page"))).ms).toBeLessThan(5);
+  });
+  test("many requests at once still wait one limit, not one after the other", async () => {
+    const { relay, flags } = setup();
+    relay.state.mode = "hang";
+    const all = await timed(() =>
+      Promise.all(Array.from({ length: 200 }, (_, i) => flags.get("mail-sender", { tenant: `s${i}` }))),
+    );
+    expect(all.ms).toBeLessThan(LIMIT + MARGIN);
+    expect(new Set(all.value)).toEqual(new Set(["smtp"]));
+  });
+});
+
+describe("after a good read: every failure keeps the last good value, with no wait", () => {
+  for (const mode of [
+    "hang",
+    "slow",
+    "hang-after-headers",
+    "html",
+    "not-json",
+    "wrong-shape",
+    "500",
+    "401",
+    "empty-file",
+  ] as Mode[]) {
+    test(mode, async () => {
+      const { relay, flags } = setup({ refreshMs: 20 });
+      expect(await flags.get("mail-sender", { tenant: "tenant-a" })).toBe("api");
+      relay.state.mode = mode;
+      const seen = relay.state.requests;
+      await until(async () => relay.state.requests > seen);
+      await Bun.sleep(60);
+      const read = await timed(() => flags.get("mail-sender", { tenant: "tenant-a" }));
+      expect(read.value).toBe("api");
+      expect(read.ms).toBeLessThan(5);
+    });
+  }
+});
+
+test("a slow relay that answers inside the limit is waited for", async () => {
+  const { relay, flags } = setup();
+  relay.state.mode = "slow";
+  relay.state.slowMs = 80;
+  expect(await flags.get("mail-sender", { tenant: "tenant-a" })).toBe("api");
+});
+
+test("a relay slower than the limit: default first, its value once it has arrived", async () => {
+  const { relay, flags } = setup();
+  relay.state.mode = "slow";
+  relay.state.slowMs = 400;
+  expect(await flags.get("mail-sender", { tenant: "tenant-a" })).toBe("smtp");
+  await until(async () => (await flags.get("mail-sender", { tenant: "tenant-a" })) === "api");
+});
+
+for (const mode of ["hang", "hang-after-headers"] as Mode[])
+  test(`a relay that comes back is picked up without a restart: ${mode}`, async () => {
+    const { relay, flags, problems } = setup({ refreshMs: 30 });
+    relay.state.mode = mode;
+    expect(await flags.get("mail-sender", { tenant: "tenant-a" })).toBe("smtp");
+    relay.state.mode = "ok";
+    // The hanging request holds its place until the background limit of 2 s ends it.
+    for (let i = 0; i < 150 && (await flags.get("mail-sender", { tenant: "tenant-a" })) !== "api"; i++)
+      await Bun.sleep(20);
+    expect(await flags.get("mail-sender", { tenant: "tenant-a" })).toBe("api");
+    expect(problems.filter((p) => p.includes("cannot be read"))).toHaveLength(1); // not one line for each poll
+    await Bun.sleep(100);
+    expect(problems.filter((p) => p.includes("answers again"))).toHaveLength(1);
+  });
+
+test("a flip arrives in an idle app, with no read in between", async () => {
+  const { relay, flags } = setup({ refreshMs: 30 });
+  expect(await flags.get("new-page")).toBe(true);
+  relay.state.values["new-page"] = false;
+  await Bun.sleep(150);
+  expect(await flags.get("new-page")).toBe(false);
+});
+
+test("unknown flag: the default, and one log line that names it", async () => {
+  const { relay, flags, problems } = setup({ refreshMs: 20 });
+  delete relay.state.values["new-page"];
+  expect(await flags.get("new-page")).toBe(false);
+  await Bun.sleep(100);
+  expect(problems.filter((p) => p.includes("new-page"))).toHaveLength(1);
+});
+
+test("wrong type or a value outside the list: the default when cold, the last good value after that", async () => {
+  const { relay, flags, problems } = setup({ refreshMs: 20 });
+  relay.state.values["new-page"] = "true"; // text, not on/off
+  relay.state.values["mail-sender"] = "apy";
+  expect(await flags.get("new-page")).toBe(false);
+  expect(await flags.get("mail-sender")).toBe("smtp");
+  expect(problems.some((p) => p.includes("apy"))).toBe(true);
+  relay.state.values["mail-sender"] = "api";
+  await until(async () => (await flags.get("mail-sender")) === "api");
+  relay.state.values["mail-sender"] = 1;
+  await Bun.sleep(100);
+  expect(await flags.get("mail-sender")).toBe("api");
+});
+
+test("no URL: defaults, no request, no wait", async () => {
+  const flags = createFlags(list, {});
+  expect(await flags.get("mail-sender", { tenant: "tenant-a" })).toBe("smtp");
+  expect(await flags.get("new-page")).toBe(false);
+});
+
+test("two copies of the module in one process share one cache (Next.js bundles each route alone)", async () => {
+  const { relay, flags } = setup();
+  await flags.get("new-page");
+  const seen = relay.state.requests;
+  const second = createFlags(list, { url: relay.url, refreshMs: 60_000 });
+  expect(await second.get("new-page")).toBe(true);
+  expect(relay.state.requests).toBe(seen);
+});
+
+test("an optional flag that is missing from the file is not a problem, a wrong value is", async () => {
+  const relay = startRelay({});
+  const problems: string[] = [];
+  const flags = createFlags(
+    { extra: { default: true, optional: true } },
+    { url: relay.url, refreshMs: 20, log: (m) => problems.push(m) },
+  );
+  cleanup.push(() => {
+    void flags.close();
+    relay.stop();
+  });
+  expect(await flags.get("extra")).toBe(true);
+  await Bun.sleep(80);
+  expect(problems).toEqual([]);
+  relay.state.values.extra = "off";
+  await Bun.sleep(80);
+  expect(problems).toHaveLength(1);
+});
