@@ -28,7 +28,9 @@ export interface NakamaFlags<T extends FlagList> {
  * Call at the top level of the script. Pass a function when the list is only complete once the
  * whole script has loaded.
  */
-export function createFlags<const T extends FlagList>(list: (T & CheckedList<T>) | (() => T)): NakamaFlags<T> {
+export function createFlags<const T extends FlagList>(
+  list: (T & CheckedList<T>) | (() => T & CheckedList<T>),
+): NakamaFlags<T> {
   let built: T | undefined;
   const read = function (): T {
     if (built === undefined) built = typeof list === "function" ? list() : (list as T);
@@ -39,7 +41,9 @@ export function createFlags<const T extends FlagList>(list: (T & CheckedList<T>)
     get: function (nk, flag) {
       if (nk.localcacheGet(OWNER) === undefined) startPoller(nk);
       const value = nk.localcacheGet(PREFIX + "value." + flag);
-      return (value === undefined ? read()[flag]!.default : value) as FlagValue<T[typeof flag]>;
+      const definition = read()[flag]!;
+      // Checked here too: another list can have the same flag with other values.
+      return (isAllowed(definition, value) ? value : definition.default) as FlagValue<T[typeof flag]>;
     },
   };
 }
@@ -74,6 +78,7 @@ export function refresh(
     for (const list of lists) {
       for (const flag of Object.keys(list())) {
         const definition = list()[flag]!;
+        // The cache keeps true and false as they are. Only its type says text.
         if (isAllowed(definition, values[flag])) nk.localcachePut(PREFIX + "value." + flag, values[flag] as string);
         else if (values[flag] !== undefined || !definition.optional)
           problem += " " + flag + "=" + JSON.stringify(values[flag]);

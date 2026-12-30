@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { OFREPApi } from "@openfeature/ofrep-core";
 import { type EvaluationContext, OpenFeature } from "@openfeature/server-sdk";
 import { CachedProvider, type ReadValues } from "./cached-provider.js";
@@ -28,11 +29,17 @@ const BACKGROUND_MS = 2000;
 export function createFlags<const T extends FlagList>(list: T & CheckedList<T>, options: FlagOptions = {}): Flags<T> {
   // OpenFeature keeps its providers on globalThis. The domain is the setup itself, so every copy of
   // the calling module (Next.js bundles each route alone) finds the provider and cache of the first.
-  const domain = `flags:${options.url ?? ""}:${JSON.stringify(list)}`;
-  if (options.url && !isRegistered(domain)) {
+  // The key is part of it as a hash, because everything on globalThis can read the name.
+  const { url, apiKey } = options;
+  if (!url) return defaults(list);
+  const key = createHash("sha256")
+    .update(apiKey ?? "")
+    .digest("hex");
+  const domain = `flags:${url}:${key}:${JSON.stringify(list)}`;
+  if (!isRegistered(domain)) {
     OpenFeature.setProvider(
       domain,
-      new CachedProvider(relay(options.url, options.apiKey), list, {
+      new CachedProvider(relay(url, apiKey), list, {
         coldStartMs: options.coldStartMs ?? 200,
         refreshMs: options.refreshMs ?? 10_000,
         log: options.log ?? ((message) => console.warn(message)),
@@ -53,6 +60,14 @@ export function createFlags<const T extends FlagList>(list: T & CheckedList<T>, 
       return (isAllowed(definition, value) ? value : definition.default) as FlagValue<T[typeof flag]>;
     },
     close: () => OpenFeature.getProvider(domain).onClose?.() ?? Promise.resolve(),
+  };
+}
+
+/** Without a relay. OpenFeature is left out, because the app may have a provider of its own there. */
+function defaults<T extends FlagList>(list: T): Flags<T> {
+  return {
+    get: (flag) => Promise.resolve((list[flag] as FlagList[string]).default as FlagValue<T[typeof flag]>),
+    close: () => Promise.resolve(),
   };
 }
 

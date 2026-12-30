@@ -23,4 +23,6 @@ function types(nk: nkruntime.Nakama): void {
 function wrongDefault(): void {
   // @ts-expect-error the default is not in the list
   FeatureFlags.createFlags({ "mail-sender": { values: ["smtp", "api"], default: "apy" } });
+  // @ts-expect-error the same in a list that is built later
+  FeatureFlags.createFlags(() => ({ "mail-sender": { values: ["smtp", "api"], default: "apy" } }));
 }

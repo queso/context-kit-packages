@@ -17,6 +17,8 @@ interface Snapshot {
   /** Last good values. A flag without one gets the default from the code. */
   values: Map<string, FlagValue>;
   refreshing: Promise<void> | undefined;
+  /** The first read has ended, well or not. After that nobody waits for this context. */
+  loaded: boolean;
 }
 
 /** Contexts are tenants, regions and the like. This only stops a mistake, such as one context per request. */
@@ -76,13 +78,13 @@ export class CachedProvider implements Provider {
     const key = JSON.stringify(Object.entries(context).sort(([a], [b]) => (a < b ? -1 : 1)));
     let snapshot = this.snapshots.get(key);
     if (snapshot === undefined) {
-      snapshot = { context, values: new Map(), refreshing: undefined };
+      snapshot = { context, values: new Map(), refreshing: undefined, loaded: false };
       if (this.snapshots.size < MAX_CONTEXTS) this.snapshots.set(key, snapshot);
       else this.report("contexts", `more than ${MAX_CONTEXTS} different contexts, new ones are not cached`);
       const first = this.refresh(snapshot);
       // Once the relay is known to be down nobody waits for it again until it has answered.
       if (!this.down && !(await within(first, this.options.coldStartMs))) this.markDown();
-    } else if (snapshot.refreshing !== undefined && !this.down && !snapshot.values.has(flag)) {
+    } else if (snapshot.refreshing !== undefined && !snapshot.loaded && !this.down) {
       // Another request is already waiting for this context's first values.
       await within(snapshot.refreshing, this.options.coldStartMs);
     }
@@ -96,6 +98,7 @@ export class CachedProvider implements Provider {
       .catch(() => undefined)
       .then((raw) => {
         snapshot.refreshing = undefined;
+        snapshot.loaded = true;
         if (raw === undefined) return this.markDown();
         if (this.down) this.options.log("flags: the relay answers again");
         this.down = false;

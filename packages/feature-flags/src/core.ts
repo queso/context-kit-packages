@@ -30,7 +30,7 @@ export function isAllowed(definition: FlagDefinition | undefined, value: unknown
 export function valuesIn(body: unknown): Record<string, unknown> | undefined {
   const flags = (body as { flags?: unknown } | null | undefined)?.flags;
   if (!Array.isArray(flags)) return undefined;
-  const values: Record<string, unknown> = {};
+  const values = Object.create(null) as Record<string, unknown>; // the names come from outside
   for (const flag of flags as ({ key?: unknown; value?: unknown } | null)[]) {
     if (flag && typeof flag.key === "string") values[flag.key] = flag.value;
   }

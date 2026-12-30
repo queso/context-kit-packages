@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { InMemoryProvider, OpenFeature } from "@openfeature/server-sdk";
 import { createFlags } from "../index.js";
 import { type Mode, startRelay } from "./relay.js";
 
@@ -177,7 +178,10 @@ test("two copies of the module in one process share one cache (Next.js bundles e
   const { relay, flags } = setup();
   await flags.get("new-page");
   const seen = relay.state.requests;
-  const second = createFlags(list, { url: relay.url, refreshMs: 60_000 });
+  const copy = "../index.js?copy"; // Bun loads this as a module of its own
+  const { createFlags: createFromCopy } = (await import(copy)) as typeof import("../index.js");
+  expect(createFromCopy).not.toBe(createFlags);
+  const second = createFromCopy(list, { url: relay.url, refreshMs: 60_000 });
   expect(await second.get("new-page")).toBe(true);
   expect(relay.state.requests).toBe(seen);
 });
@@ -215,4 +219,38 @@ test("a caller's own targeting key does not make a context of its own", async ()
   const { relay, flags } = setup();
   for (let i = 0; i < 20; i++) await flags.get("new-page", { targetingKey: `user-${i}` });
   expect(relay.state.requests).toBe(1);
+});
+
+test("a missing flag does not wait again while values are read in the background", async () => {
+  const { relay, flags } = setup({ refreshMs: 50 });
+  delete relay.state.values["new-page"];
+  expect(await flags.get("new-page")).toBe(false);
+  relay.state.mode = "slow";
+  relay.state.slowMs = 150;
+  for (let i = 0; i < 20; i++) {
+    expect((await timed(() => flags.get("new-page"))).ms).toBeLessThan(FROM_MEMORY);
+    await Bun.sleep(10);
+  }
+});
+
+test("two API keys for one relay do not share values", async () => {
+  const { relay, flags } = setup();
+  await flags.get("new-page");
+  const seen = relay.state.requests;
+  const other = createFlags(list, { url: relay.url, apiKey: "other", refreshMs: 60_000 });
+  cleanup.push(() => void other.close());
+  await other.get("new-page");
+  expect(relay.state.requests).toBe(seen + 1);
+});
+
+test("without a URL the app's own OpenFeature provider is left alone", async () => {
+  let closed = 0;
+  const own = { variants: { on: true }, defaultVariant: "on", disabled: false } as const;
+  const provider = Object.assign(new InMemoryProvider({ "new-page": own }), { onClose: async () => void closed++ });
+  await OpenFeature.setProviderAndWait(provider);
+  const flags = createFlags(list, {});
+  expect(await flags.get("new-page")).toBe(false);
+  await flags.close();
+  expect(closed).toBe(0);
+  await OpenFeature.clearProviders();
 });
