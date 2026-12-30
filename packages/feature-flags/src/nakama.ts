@@ -63,6 +63,7 @@ export function refresh(
   const url = ctx.env["FLAGS_URL"];
   if (!url) return;
   let problem = "";
+  let unreadable = false;
   try {
     const headers: { [name: string]: string } = { "Content-Type": "application/json" };
     if (ctx.env["FLAGS_API_KEY"]) headers["X-API-Key"] = ctx.env["FLAGS_API_KEY"]!;
@@ -80,14 +81,17 @@ export function refresh(
     }
     if (problem !== "") problem = "not in the flags file, or set to a value the code does not know:" + problem;
   } catch (error) {
+    unreadable = true;
     problem = "the relay cannot be read: " + error;
   }
-  // One line for each change of state, not one for each poll.
-  if (problem.slice(0, 40) !== (nk.localcacheGet(PREFIX + "problem", "") as string).slice(0, 40)) {
+  // One line for each change of state, not one for each poll. The text of a failed request can
+  // differ each time, so all of those count as one state.
+  const state = unreadable ? "unreadable" : problem;
+  if (state !== nk.localcacheGet(PREFIX + "problem", "")) {
     if (problem === "") logger.info("feature flags: the relay answers again");
     else logger.warn("feature flags: %s. Last good values and defaults stay in use", problem);
   }
-  nk.localcachePut(PREFIX + "problem", problem);
+  nk.localcachePut(PREFIX + "problem", state);
 }
 
 export function init(ctx: nkruntime.Context, logger: nkruntime.Logger, nk: nkruntime.Nakama) {

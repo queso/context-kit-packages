@@ -58,7 +58,7 @@ Without `url`, every flag has its default and nothing is requested. This is how 
 | `refreshMs` | `10000` | How often the values in use are read again |
 | `log` | `console.warn` | Gets one line when the flag server stops or starts answering, and one for each flag with a wrong value |
 
-`flags.close()` stops the background reads.
+`flags.close()` stops the background reads. Call `createFlags` again to start over.
 
 ## Nakama
 
@@ -104,6 +104,8 @@ runtime:
     - "FLAGS_API_KEY=..."
 ```
 
+Use an `https` address when the flag server is not on your own network, because the key is sent with every request.
+
 `createFlags` also takes a function that returns the list, for a list that is complete only once the whole script has loaded. Mark a flag `optional: true` when it may be missing from the flags file, and the log does not mention it.
 
 This part has no contexts, so rules on the server cannot tell one player from another.
@@ -123,7 +125,7 @@ This part has no contexts, so rules on the server cannot tell one player from an
 
 ## Limits
 
-- A context is for a tenant, a region or the like. Each different context is cached and refreshed on its own, up to 1,000 of them. Do not pass a user or request id: the ones above the limit are not cached, so each of their reads asks the flag server.
+- A context is for a tenant, a region or the like. Do not pass a user or request id. Each different context is one request every `refreshMs` for as long as the app runs, also when it is no longer used, because dropping it would drop its last good values. Above 1,000 contexts new ones are not cached, so each of their reads asks the flag server. The log says so once.
 - Flags are on/off or a text. Numbers and objects are not supported.
 - There are no percentage rollouts per user, because the targeting key is always the same.
 

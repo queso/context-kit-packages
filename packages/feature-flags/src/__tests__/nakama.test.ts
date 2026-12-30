@@ -151,3 +151,18 @@ test("a poller that cannot start: defaults, no throw", () => {
   };
   expect(s.vm().flags.get(s.nk, "mail-sender")).toBe("smtp");
 });
+
+test("the log names a second flag that goes wrong, and not each different text of a failed request", () => {
+  const s = server(answer({ ...good, "mail-sender": "apy" }));
+  s.vm().flags.get(s.nk, "new-page");
+  s.run(21);
+  expect(s.logs).toHaveLength(1);
+  s.state.answer = answer({ ...good, "mail-sender": "apy", "new-page": "yes" });
+  s.run(20);
+  expect(s.logs).toHaveLength(2);
+  expect(s.logs[1]).toContain('new-page="yes"');
+  let request = 0;
+  s.state.answer = () => ({ code: 500 + request++, body: "" });
+  s.run(40);
+  expect(s.logs).toHaveLength(3);
+});

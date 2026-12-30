@@ -43,8 +43,9 @@ export function createFlags<const T extends FlagList>(list: T & CheckedList<T>, 
   return {
     async get(flag, context = {}) {
       const definition = list[flag] as FlagList[string];
-      // Rules need a targeting key on some servers. We never target one user, so it is always the same.
-      const evaluation: EvaluationContext = { targetingKey: "server", ...context };
+      // Rules need a targeting key on some servers. We never target one user, so it is always the same,
+      // also when the caller passes one: each different context costs a request of its own.
+      const evaluation: EvaluationContext = { ...context, targetingKey: "server" };
       const value =
         typeof definition.default === "boolean"
           ? await client.getBooleanValue(flag, definition.default, evaluation)
@@ -56,7 +57,9 @@ export function createFlags<const T extends FlagList>(list: T & CheckedList<T>, 
 }
 
 function isRegistered(domain: string): boolean {
-  return OpenFeature.getProvider(domain).metadata.name === "Cached flags";
+  // Not instanceof, because another copy of this module has its own class.
+  const provider = OpenFeature.getProvider(domain) as Partial<CachedProvider>;
+  return provider.metadata?.name === "Cached flags" && !provider.closed;
 }
 
 /** Reads all values in one OFREP request, which any OFREP server answers. */

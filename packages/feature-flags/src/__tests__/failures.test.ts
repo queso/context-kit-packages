@@ -8,6 +8,7 @@ const list = {
 } as const;
 const LIMIT = 200;
 const MARGIN = 60; // timers on a busy machine
+const FROM_MEMORY = 50; // far below LIMIT, so a second wait still fails the test
 const cleanup: (() => void)[] = [];
 afterEach(() => {
   for (const f of cleanup.splice(0)) f();
@@ -59,7 +60,7 @@ describe("cold start: the default from the code, within the limit, and no second
         () => flags.get("new-page"), // another flag, another context
         () => flags.get("mail-sender", { tenant: "never-seen" }),
       ] as (() => Promise<unknown>)[])
-        expect((await timed(read)).ms).toBeLessThan(5);
+        expect((await timed(read)).ms).toBeLessThan(FROM_MEMORY);
     });
   }
   test("relay down (connection refused)", async () => {
@@ -67,7 +68,7 @@ describe("cold start: the default from the code, within the limit, and no second
     const first = await timed(() => flags.get("mail-sender", { tenant: "tenant-a" }));
     expect(first.value).toBe("smtp");
     expect(first.ms).toBeLessThan(LIMIT + MARGIN);
-    expect((await timed(() => flags.get("new-page"))).ms).toBeLessThan(5);
+    expect((await timed(() => flags.get("new-page"))).ms).toBeLessThan(FROM_MEMORY);
   });
   test("many requests at once still wait one limit, not one after the other", async () => {
     const { relay, flags } = setup();
@@ -101,7 +102,7 @@ describe("after a good read: every failure keeps the last good value, with no wa
       await Bun.sleep(60);
       const read = await timed(() => flags.get("mail-sender", { tenant: "tenant-a" }));
       expect(read.value).toBe("api");
-      expect(read.ms).toBeLessThan(5);
+      expect(read.ms).toBeLessThan(FROM_MEMORY);
     });
   }
 });
@@ -198,4 +199,20 @@ test("an optional flag that is missing from the file is not a problem, a wrong v
   relay.state.values.extra = "off";
   await Bun.sleep(80);
   expect(problems).toHaveLength(1);
+});
+
+test("after close(), a new createFlags reads again", async () => {
+  const { relay, flags } = setup({ refreshMs: 20 });
+  expect(await flags.get("new-page")).toBe(true);
+  await flags.close();
+  const again = createFlags(list, { url: relay.url, refreshMs: 20 });
+  cleanup.push(() => void again.close());
+  relay.state.values["new-page"] = false;
+  await until(async () => (await again.get("new-page")) === false);
+});
+
+test("a caller's own targeting key does not make a context of its own", async () => {
+  const { relay, flags } = setup();
+  for (let i = 0; i < 20; i++) await flags.get("new-page", { targetingKey: `user-${i}` });
+  expect(relay.state.requests).toBe(1);
 });

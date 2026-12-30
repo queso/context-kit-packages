@@ -36,6 +36,8 @@ export class CachedProvider implements Provider {
   private readonly reported = new Set<string>();
   private readonly timer: ReturnType<typeof setInterval>;
   private down = false;
+  /** A closed provider no longer reads values, so createFlags puts a new one in its place. */
+  closed = false;
 
   constructor(
     private readonly readValues: ReadValues,
@@ -63,6 +65,7 @@ export class CachedProvider implements Provider {
 
   async onClose() {
     clearInterval(this.timer);
+    this.closed = true;
   }
 
   private async resolve<T extends boolean | string>(

@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
 const read = (name: string) => readFileSync(new URL(`../src/${name}`, import.meta.url), "utf8");
 const body = [read("core.ts"), read("nakama.ts")].join("\n").replace(/^import .*\n/gm, "");
-if (/^import /m.test(body)) throw new Error("an import is left, Nakama cannot load it");
+if (/^import\b|\bfrom "/m.test(body)) throw new Error("an import is left, Nakama cannot load it");
 mkdirSync(new URL("../dist/nakama/", import.meta.url), { recursive: true });
 writeFileSync(
   new URL("../dist/nakama/feature-flags.ts", import.meta.url),
