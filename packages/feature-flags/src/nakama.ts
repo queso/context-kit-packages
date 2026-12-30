@@ -28,12 +28,12 @@ export interface NakamaFlags<T extends FlagList> {
  * Call at the top level of the script. Pass a function when the list is only complete once the
  * whole script has loaded.
  */
-export function createFlags<const T extends FlagList>(
-  list: (T & CheckedList<T>) | (() => T & CheckedList<T>),
-): NakamaFlags<T> {
+export function createFlags<const T extends FlagList>(list: () => T & CheckedList<T>): NakamaFlags<T>;
+export function createFlags<const T extends FlagList>(list: T & CheckedList<T>): NakamaFlags<T>;
+export function createFlags<T extends FlagList>(list: T | (() => T)): NakamaFlags<T> {
   let built: T | undefined;
   const read = function (): T {
-    if (built === undefined) built = typeof list === "function" ? list() : (list as T);
+    if (built === undefined) built = typeof list === "function" ? list() : list;
     return built;
   };
   lists.push(read);

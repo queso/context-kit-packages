@@ -15,10 +15,11 @@ MAPS.unfinished = false;
 
 function types(nk: nkruntime.Nakama): void {
   const backend: "smtp" | "api" = flags.get(nk, "mail-sender");
+  const map: boolean = mapFlags.get(nk, "map-dunes");
   // @ts-expect-error misspelled flag name
   flags.get(nk, "mail-sendr");
   // @ts-expect-error value outside the list
-  if (backend === "apy") return;
+  if (backend === "apy" || map) return;
 }
 function wrongDefault(): void {
   // @ts-expect-error the default is not in the list
