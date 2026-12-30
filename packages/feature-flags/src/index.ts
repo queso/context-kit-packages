@@ -81,8 +81,10 @@ function isRegistered(domain: string): boolean {
 function relay(baseUrl: string, apiKey: string | undefined): ReadValues {
   const api = new OFREPApi(
     { baseUrl, ...(apiKey ? { headers: [["X-API-Key", apiKey]] as [string, string][] } : {}) },
+    // No redirects, they would carry the key to another host.
     // OFREPApi's own timeout stops counting when the headers arrive. This one covers the body too.
-    ((input, init) => fetch(input, { ...init, signal: AbortSignal.timeout(BACKGROUND_MS) })) as typeof fetch,
+    ((input, init) =>
+      fetch(input, { ...init, redirect: "error", signal: AbortSignal.timeout(BACKGROUND_MS) })) as typeof fetch,
   );
   return async (context) => {
     const values = valuesIn((await api.postBulkEvaluateFlags({ context })).value);

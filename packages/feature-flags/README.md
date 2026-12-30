@@ -60,6 +60,8 @@ Without `url`, every flag has its default and nothing is requested. This is how 
 
 `flags.close()` stops the background reads. Call `createFlags` again to start over.
 
+Two calls with the same list, `url` and `apiKey` in one process share one cache, because Next.js loads the file once for each route. The other options of the first call count, and `close()` stops it for both.
+
 ## Nakama
 
 A Nakama module is one script without imports, so this part is a TypeScript file you compile with your own. Add it to `tsconfig.json`, before the files that use it. It needs TypeScript 5 and the `nakama-runtime` types.

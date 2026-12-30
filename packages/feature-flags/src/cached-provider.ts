@@ -100,7 +100,7 @@ export class CachedProvider implements Provider {
         snapshot.refreshing = undefined;
         snapshot.loaded = true;
         if (raw === undefined) return this.markDown();
-        if (this.down) this.options.log("flags: the relay answers again");
+        if (this.down) this.log("flags: the relay answers again");
         this.down = false;
         for (const [flag, definition] of Object.entries(this.list)) {
           const value = raw[flag];
@@ -119,15 +119,24 @@ export class CachedProvider implements Provider {
     return snapshot.refreshing;
   }
 
+  /** The app's own function. If it throws, no read may fail or hang because of it. */
+  private log(message: string) {
+    try {
+      this.options.log(message);
+    } catch {
+      // Nowhere left to report it.
+    }
+  }
+
   private markDown() {
-    if (!this.down) this.options.log("flags: the relay cannot be read, last good values and defaults stay in use");
+    if (!this.down) this.log("flags: the relay cannot be read, last good values and defaults stay in use");
     this.down = true;
   }
 
   private report(key: string, message: string) {
     if (this.reported.has(key)) return;
     this.reported.add(key);
-    this.options.log(`flags: ${message}`);
+    this.log(`flags: ${message}`);
   }
 }
 

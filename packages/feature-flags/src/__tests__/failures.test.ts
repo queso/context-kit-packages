@@ -254,3 +254,29 @@ test("without a URL the app's own OpenFeature provider is left alone", async () 
   expect(closed).toBe(0);
   await OpenFeature.clearProviders();
 });
+
+test("a log function that throws does not make a read fail or hang", async () => {
+  const flags = createFlags(list, {
+    url: "http://127.0.0.1:1",
+    refreshMs: 20,
+    log: () => {
+      throw new Error("no log");
+    },
+  });
+  cleanup.push(() => void flags.close());
+  expect(await flags.get("new-page")).toBe(false);
+  await Bun.sleep(60);
+  expect(await flags.get("mail-sender")).toBe("smtp");
+});
+
+test("a redirect is not followed, so the key stays with the relay", async () => {
+  const { relay } = setup();
+  const moved = Bun.serve({ port: 0, fetch: () => Response.redirect(`${relay.url}/ofrep/v1/evaluate/flags`, 307) });
+  const flags = createFlags(list, { url: `http://127.0.0.1:${moved.port}`, apiKey: "k", log: () => {} });
+  cleanup.push(() => {
+    void flags.close();
+    void moved.stop(true);
+  });
+  expect(await flags.get("new-page")).toBe(false);
+  expect(relay.state.requests).toBe(0);
+});
