@@ -15,6 +15,7 @@ export class ShopifyError extends Error {
       | "inactive"
       | "temporary"
       | "malformed"
+      | "undecryptable"
       | "revoked"
       | "denied"
       | "graphql"
@@ -52,16 +53,24 @@ export function vault<Value = Tokens>(key: Uint8Array, binding: string) {
       return Buffer.concat([iv, cipher.getAuthTag(), body]).toString("base64");
     },
     open(value: string): Value {
-      const data = Buffer.from(value, "base64");
-      const cipher = createDecipheriv("aes-256-gcm", key, data.subarray(0, 12));
-      cipher.setAAD(Buffer.from(binding));
-      cipher.setAuthTag(data.subarray(12, 28));
-      return JSON.parse(
-        Buffer.concat([
-          cipher.update(data.subarray(28)),
-          cipher.final(),
-        ]).toString(),
-      );
+      try {
+        const data = Buffer.from(value, "base64");
+        const cipher = createDecipheriv(
+          "aes-256-gcm",
+          key,
+          data.subarray(0, 12),
+        );
+        cipher.setAAD(Buffer.from(binding));
+        cipher.setAuthTag(data.subarray(12, 28));
+        return JSON.parse(
+          Buffer.concat([
+            cipher.update(data.subarray(28)),
+            cipher.final(),
+          ]).toString(),
+        );
+      } catch {
+        throw new ShopifyError("undecryptable");
+      }
     },
   };
 }

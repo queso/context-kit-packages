@@ -71,7 +71,7 @@ function jwt(shop: string, overrides = {}, signingKey = secret) {
   );
 }
 
-function fixture(name: string) {
+function fixture(name: string, key = randomBytes(32)) {
   const target = { tenant: name, shop: name + ".myshopify.com" };
   const id = Math.floor(Math.random() * 100000000);
   const shopId = "gid://shopify/Shop/" + id;
@@ -90,7 +90,7 @@ function fixture(name: string) {
     db,
     clientId,
     secret,
-    key: randomBytes(32),
+    key,
     hostName: "app.example",
     apiVersion: "2026-10",
     fetch: (async (input: string, init: RequestInit) => {
@@ -831,16 +831,26 @@ test("ListOnce UI rollback retains the single refresh owner and leaves untouched
 });
 
 test("ciphertext cannot be moved between installations", async () => {
-  const a = fixture("source"),
-    b = fixture("destination");
-  await a.install();
-  const job = await b.install();
-  await db
-    .update(schema.installations)
-    .set({ credentials: (await a.read()).credentials })
-    .where(eq(schema.installations.shop, job.shop));
-  await expect(b.app.client(job).ensureFresh()).rejects.toThrow();
-  expect(b.state.refreshes).toBe(0);
+  const source = fixture("source");
+  const other = fixture("destination", source.config.key);
+  const first = await source.install();
+  const { credentials } = await source.read();
+  const replacement = await source.install();
+  expect(replacement.generation).not.toBe(first.generation);
+  // The replacement differs only in generation. Both shops use the same key.
+  for (const [f, job] of [
+    [source, replacement],
+    [other, await other.install()],
+  ] as const) {
+    await db
+      .update(schema.installations)
+      .set({ credentials })
+      .where(eq(schema.installations.shop, job.shop));
+    await expect(f.app.client(job).ensureFresh()).rejects.toMatchObject({
+      code: "undecryptable",
+    });
+    expect(f.state.refreshes).toBe(0);
+  }
 });
 
 for (const outcome of ["invalidDecision", "undecryptable"] as const) {
@@ -1010,4 +1020,21 @@ test("discards the stale decision when a receipt changes during reconciliation",
   expect(receipt.decision).toBeNull();
   expect(f.seen).toEqual([]);
   expect((await f.read()).status).toBe("active");
+});
+
+test("migration indexes pending deliveries in polling order", async () => {
+  const indexes = pgTable("pg_indexes", {
+    schema: text("schemaname"),
+    table: text("tablename"),
+    definition: text("indexdef"),
+  });
+  const [match] = await db
+    .select({ definition: indexes.definition })
+    .from(indexes)
+    .where(and(
+      eq(indexes.schema, sql`current_schema()`),
+      eq(indexes.table, "shopify_deliveries"),
+      sql`${indexes.definition} like '%(app, received_at, id) WHERE (processed_at IS NULL)'`,
+    ));
+  expect(match).toBeDefined();
 });

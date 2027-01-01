@@ -1,3 +1,4 @@
+import { isNull } from "drizzle-orm";
 import {
   index,
   pgTable,
@@ -94,6 +95,7 @@ export const deliveries = pgTable(
   },
   (t) => [
     unique().on(t.app, t.deliveryId, t.fingerprint, t.topic),
+    index().on(t.app, t.receivedAt, t.id).where(isNull(t.processedAt)),
     index().on(t.app, t.shop, t.processedAt),
     index().on(t.app, t.shop, t.topic, t.fingerprint),
   ],

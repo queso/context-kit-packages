@@ -70,6 +70,12 @@ try {
   await $`NEXT_TELEMETRY_DISABLED=1 node node_modules/next/dist/bin/next build`.cwd(
     dir,
   );
+  // This fixture serves only a route handler. Verify Next emitted it without a page or layout.
+  const routes = await Bun.file(
+    join(dir, ".next/server/app-paths-manifest.json"),
+  ).json();
+  if (!routes["/api/webhooks/shopify/route"])
+    throw Error("Next.js did not build the Shopify webhook route");
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

@@ -159,6 +159,7 @@ Every call reloads the active generation. Schedule `admin.ensureFresh()` for idl
 | Error code | Worker action |
 | --- | --- |
 | temporary | Back off with jitter on timeout, throttling or server failure. Retry safe reads. Reconcile uncertain writes first. |
+| undecryptable | Stop work for this installation. Verify the encryption key and the stored credential binding to the app, tenant, shop and generation before resuming. Reconnect if the grant cannot be recovered. |
 | malformed | Shopify returned a successful status without a usable JSON object. Stop automatic retries. Check the response path and reconcile any token exchange or mutation before trying again. |
 | revoked | Refresh expired or Shopify returned invalid_grant. Credentials cleared, prompt for reauthorization. |
 | inactive | Stop stale, disconnected or mismatched work. Wait for server reconciliation before scheduling fresh work for a fenced generation. |
