@@ -6,10 +6,10 @@ An app keeps working when the flag server does not. A read is answered from memo
 
 ## Installation
 
-The first release of this package is still pending. It will attach a tarball to a [GitHub release](https://github.com/queso/context-kit-packages/releases), and the install command will have this form, with the released version in both places:
+Each release attaches a tarball to a [GitHub release](https://github.com/queso/context-kit-packages/releases). Install it by its URL:
 
 ```bash
-bun add https://github.com/queso/context-kit-packages/releases/download/feature-flags-v<version>/context-kit-feature-flags-<version>.tgz
+bun add https://github.com/queso/context-kit-packages/releases/download/feature-flags-v0.1.0/context-kit-feature-flags-0.1.0.tgz
 ```
 
 The package is not on npm, so `bun add @context-kit/feature-flags` does not work.
