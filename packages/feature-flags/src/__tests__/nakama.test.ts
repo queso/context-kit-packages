@@ -27,7 +27,7 @@ function server(first: Answer) {
   const requests: { url: string; headers: Record<string, string>; timeout: number }[] = [];
   const logs: string[] = [];
   const starts: string[] = [];
-  const pollers: { id: string; tick: number; ended: boolean }[] = [];
+  const pollers: { id: string; tick: number; ended: boolean; state: unknown }[] = [];
   const state = { answer: first };
   const make = () => vm.runInContext(`${script};({ flags, mapFlags, featureFlagsMatch })`, vm.createContext({})) as any;
   const main = make();
@@ -53,16 +53,19 @@ function server(first: Answer) {
     },
     matchCreate: (name: string) => {
       expect(name).toBe("feature_flags");
-      const poller = { id: `m${pollers.length}`, tick: 0, ended: false };
+      const poller = { id: `m${pollers.length}`, tick: 0, ended: false, state: {} as unknown };
       pollers.push(poller);
-      main.featureFlagsMatch.matchInit(context(poller.id), logger, nk);
+      poller.state = main.featureFlagsMatch.matchInit(context(poller.id), logger, nk).state;
       return poller.id;
     },
   };
   const run = (seconds: number) => {
     for (let s = 0; s < seconds; s++, now++)
-      for (const p of pollers.filter((p) => !p.ended))
-        p.ended = main.featureFlagsMatch.matchLoop(context(p.id), logger, nk, {}, p.tick++, {}) === null;
+      for (const p of pollers.filter((p) => !p.ended)) {
+        const next = main.featureFlagsMatch.matchLoop(context(p.id), logger, nk, {}, p.tick++, p.state);
+        if (next === null) p.ended = true;
+        else p.state = next.state;
+      }
   };
   return { state, cache, requests, logs, starts, pollers, run, nk, vm: make };
 }
@@ -216,8 +219,7 @@ describe("ETags", () => {
     expect(flags.get(s.nk, "new-page")).toBe(true);
     s.run(35);
     const sent = s.requests.map((r) => r.headers["If-None-Match"]);
-    expect(sent[0]).toBeUndefined();
-    expect(sent.slice(1).every((tag) => tag !== undefined && tag === sent[1])).toBe(true);
+    expect(sent).toEqual([undefined, undefined, expect.any(String), sent[2]]);
     expect(flags.get(s.nk, "new-page")).toBe(true);
     s.state.answer = withETag({ ...good, "new-page": false });
     s.run(10);
@@ -225,12 +227,31 @@ describe("ETags", () => {
     expect(s.logs).toEqual([]);
   });
 
+  test("two matches that start together and read different answers: the right values win", () => {
+    const s = server(withETag({ ...good, "new-page": false }));
+    const start = s.nk.matchCreate;
+    s.nk.matchCreate = (name: string) => {
+      // The other match reads the new values, and this one then writes the old ones over them.
+      s.state.answer = withETag(good);
+      start(name);
+      s.state.answer = withETag({ ...good, "new-page": false });
+      const id = start(name);
+      s.state.answer = withETag(good);
+      return id;
+    };
+    const { flags } = s.vm();
+    expect(flags.get(s.nk, "new-page")).toBe(false);
+    s.run(11);
+    expect(s.pollers.filter((p) => !p.ended)).toHaveLength(1);
+    expect(flags.get(s.nk, "new-page")).toBe(true);
+  });
+
   test("an ETag header without a value is no ETag", () => {
     const s = server((sent) => ({ ...(answer(good) as Exclude<Answer, string>)(sent), headers: { Etag: [] } }));
     s.vm().flags.get(s.nk, "new-page");
-    s.run(11);
-    expect(s.requests).toHaveLength(2);
-    expect(s.requests[1]!.headers).not.toHaveProperty("If-None-Match");
+    s.run(21);
+    expect(s.requests).toHaveLength(3);
+    expect(s.requests[2]!.headers).not.toHaveProperty("If-None-Match");
   });
 
   test("after a failure it asks for everything again, and the log is right", () => {

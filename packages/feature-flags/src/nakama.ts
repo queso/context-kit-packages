@@ -10,7 +10,6 @@ import { type CheckedList, type FlagList, type FlagValue, isAllowed, valuesIn } 
 export const MATCH_NAME = "feature_flags";
 const PREFIX = "feature_flags.";
 const OWNER = PREFIX + "poller";
-const ETAG = PREFIX + "etag";
 /** A poller that stops is replaced by the next get() after this long. */
 const OWNER_TTL_SEC = 30;
 const REFRESH_SEC = 10;
@@ -59,26 +58,31 @@ function startPoller(nk: nkruntime.Nakama): void {
   }
 }
 
-/** Reads all values in one OFREP request. Only good values are stored, everything else is left as it was. */
+/**
+ * Reads all values in one OFREP request. Only good values are stored, everything else is left as it was.
+ * Takes the ETag of the last good answer and returns that of this one, or "" when the next request
+ * should ask for everything.
+ */
 export function refresh(
   ctx: nkruntime.Context,
   logger: nkruntime.Logger,
   nk: nkruntime.Nakama,
   timeoutMs: number,
-): void {
+  etag: string,
+): string {
   const url = ctx.env["FLAGS_URL"];
-  if (!url) return;
+  if (!url) return "";
   let problem = "";
   let unreadable = false;
+  let next = "";
   try {
     const headers: { [name: string]: string } = { "Content-Type": "application/json" };
     if (ctx.env["FLAGS_API_KEY"]) headers["X-API-Key"] = ctx.env["FLAGS_API_KEY"]!;
-    const etag = nk.localcacheGet(ETAG, "") as string;
     if (etag !== "") headers["If-None-Match"] = etag;
     const body = JSON.stringify({ context: { targetingKey: "server" } });
     const response = nk.httpRequest(url + "/ofrep/v1/evaluate/flags", "post", headers, body, timeoutMs);
     // Nothing changed since the last good answer, so neither did its problems.
-    if (response.code === 304 && etag !== "") return;
+    if (response.code === 304 && etag !== "") return etag;
     const values = response.code === 200 ? valuesIn(JSON.parse(response.body)) : undefined;
     if (values === undefined) throw new Error("HTTP " + response.code + ", not an OFREP bulk answer");
     for (const list of lists) {
@@ -90,13 +94,12 @@ export function refresh(
           problem += " " + flag + "=" + JSON.stringify(values[flag]);
       }
     }
-    nk.localcachePut(ETAG, etagOf(response));
+    next = etagOf(response);
     if (problem !== "") problem = "not in the flags file, or set to a value the code does not know:" + problem;
   } catch (error) {
     unreadable = true;
+    // The next request asks for everything, so that the log can say what is right and wrong by then.
     problem = "the relay cannot be read: " + error;
-    // Ask for everything next time, so that the log can say what is right and wrong by then.
-    nk.localcachePut(ETAG, "");
   }
   // One line for each change of state, not one for each poll. The text of a failed request can
   // differ each time, so all of those count as one state.
@@ -106,6 +109,7 @@ export function refresh(
     else logger.warn("feature flags: %s. Last good values and defaults stay in use", problem);
   }
   nk.localcachePut(PREFIX + "problem", state);
+  return next;
 }
 
 function etagOf(response: nkruntime.HttpResponse): string {
@@ -120,8 +124,11 @@ function etagOf(response: nkruntime.HttpResponse): string {
 export function init(ctx: nkruntime.Context, logger: nkruntime.Logger, nk: nkruntime.Nakama) {
   const source = ctx.env["FLAGS_URL"] ? "values from the relay" : "without FLAGS_URL, so defaults";
   logger.info("feature flags: the match runs, " + source);
-  refresh(ctx, logger, nk, COLD_START_MS);
-  return { state: {}, tickRate: 1, label: MATCH_NAME };
+  refresh(ctx, logger, nk, COLD_START_MS, "");
+  // Without the ETag of this read. Another match that starts now can write its values over ours, and
+  // later answers of 304 would then keep them. The next read writes them all, and by then one match is
+  // left.
+  return { state: { etag: "" }, tickRate: 1, label: MATCH_NAME };
 }
 
 export function loop(
@@ -135,6 +142,8 @@ export function loop(
   const owner = nk.localcacheGet(OWNER, "starting");
   if (owner !== "starting" && owner !== ctx.matchId) return null;
   nk.localcachePut(OWNER, ctx.matchId!, OWNER_TTL_SEC);
-  if (tick > 0 && tick % REFRESH_SEC === 0) refresh(ctx, logger, nk, BACKGROUND_MS);
+  if (tick > 0 && tick % REFRESH_SEC === 0) {
+    state.etag = refresh(ctx, logger, nk, BACKGROUND_MS, state.etag);
+  }
   return { state: state };
 }

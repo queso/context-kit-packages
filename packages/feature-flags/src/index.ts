@@ -54,6 +54,8 @@ export function createFlags<const T extends FlagList>(list: T & CheckedList<T>, 
       }),
     );
   }
+  // Kept for close(): by then the domain can have a newer provider.
+  const provider = OpenFeature.getProvider(domain);
   const client = OpenFeature.getClient(domain);
   return withBrowserHandler(list, {
     async get(flag, context = {}) {
@@ -67,7 +69,7 @@ export function createFlags<const T extends FlagList>(list: T & CheckedList<T>, 
           : await client.getStringValue(flag, definition.default, evaluation);
       return (isAllowed(definition, value) ? value : definition.default) as FlagValue<T[typeof flag]>;
     },
-    close: () => OpenFeature.getProvider(domain).onClose?.() ?? Promise.resolve(),
+    close: () => provider.onClose?.() ?? Promise.resolve(),
   });
 }
 

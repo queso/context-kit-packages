@@ -27,6 +27,7 @@ import { createFlags } from "@context-kit/feature-flags";
 export const flags = createFlags(
   {
     "new-dashboard": { default: false },
+    "new-toolbar": { default: false },
     "mail-sender": { values: ["smtp", "api"], default: "smtp" },
   },
   { url: process.env.FLAGS_URL, apiKey: process.env.FLAGS_API_KEY },
@@ -72,7 +73,7 @@ export const GET = flags.browserHandler();
 `GET /api/flags` then answers `{"new-toolbar":true}`. The handler takes a `Request` and returns a `Response`, so Hono mounts it as well: `app.get("/api/flags", (c) => handler(c.req.raw))`.
 
 - Anybody who can open the address sees the names and values of the flags with `browser: true`. Every other flag stays out of the answer, its name too.
-- The flag server's address and key stay on the server. The values come from the app's memory, so a request here makes none there.
+- The flag server's address and key stay on the server. The values come from the app's memory. Only the first request for a context asks the flag server, and each one above the 1,000 contexts under Limits.
 - The answer has an ETag of its own, over the browser flags only. A browser sends it back by itself, and the handler answers 304 while nothing changed. A flip of another flag does not show.
 - For rules, give the context: `flags.browserHandler(async (request) => ({ tenant: await tenantOf(request) }))`. Take it from the session. A context from the query or the body would let a visitor choose it.
 

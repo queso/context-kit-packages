@@ -216,6 +216,18 @@ test("after close(), a new createFlags reads again", async () => {
   await until(async () => (await again.get("new-page")) === false);
 });
 
+test("close() of old flags leaves newer ones with the same setup alone", async () => {
+  const { relay, flags } = setup({ refreshMs: 20 });
+  const second = createFlags(list, { url: relay.url, refreshMs: 20 });
+  await flags.close();
+  const third = createFlags(list, { url: relay.url, refreshMs: 20 });
+  cleanup.push(() => void third.close());
+  expect(await third.get("new-page")).toBe(true);
+  await second.close();
+  relay.state.values["new-page"] = false;
+  await until(async () => (await third.get("new-page")) === false);
+});
+
 test("after close(), the old flags keep their last values and ask nobody", async () => {
   const { relay, flags } = setup({ refreshMs: 20 });
   expect(await flags.get("new-page")).toBe(true);
