@@ -584,6 +584,52 @@ test("encrypted replacement survives an OAuth identity timeout and resumes witho
   await f.app.client(job).ensureFresh();
 });
 
+test("a failed write after a worker refresh signals grant recovery", async () => {
+  const f = fixture("refresh-write");
+  const job = await f.install();
+  const before = await f.read();
+  await db.execute(sql`alter table shopify_installations add constraint fixture_no_rotation
+    check (shop <> 'refresh-write.myshopify.com' or expires < installed_at + interval '5 minutes')`);
+  try {
+    await expect(f.app.client(job).query("{shop{id}}")).rejects.toMatchObject({
+      code: "grant_recovery",
+    });
+    expect(f.state.refreshes).toBe(1);
+    expect(f.state.calls).toBe(3); // exchange, identity, refresh only
+    expect((await f.read()).credentials).toBe(before.credentials);
+  } finally {
+    await db.execute(
+      sql`alter table shopify_installations drop constraint fixture_no_rotation`,
+    );
+  }
+});
+
+test("a failed commit after a pending refresh signals grant recovery", async () => {
+  const f = fixture("pending-commit");
+  f.state.identityTimeout = true;
+  await expect(f.install()).rejects.toMatchObject({ code: "temporary" });
+  f.state.identityTimeout = false;
+  await db.update(schema.pendingGrants)
+    .set({ expires: new Date(0) })
+    .where(eq(schema.pendingGrants.shop, f.target.shop));
+  await db.execute(sql`create function reject_pending_rotation() returns trigger
+    language plpgsql as $$ begin raise exception 'failed commit'; end $$`);
+  try {
+    await db.execute(sql`create constraint trigger reject_pending_rotation
+      after update on shopify_pending_grants deferrable initially deferred
+      for each row when (new.shop = 'pending-commit.myshopify.com')
+      execute function reject_pending_rotation()`);
+    await expect(f.app.resumeBind(f.target)).rejects.toMatchObject({
+      code: "grant_recovery",
+    });
+    expect(f.state.refreshes).toBe(1);
+    expect(f.state.calls).toBe(3); // no identity probe after a failed commit
+    expect(await f.read()).toBeUndefined();
+  } finally {
+    await db.execute(sql`drop function reject_pending_rotation() cascade`);
+  }
+});
+
 test("a failed post-exchange write leaves the old grant fenced and needs fresh authorization", async () => {
   const f = fixture("failed-write");
   const old = await f.install();
@@ -767,5 +813,70 @@ for (const outcome of ["invalidDecision", "undecryptable"] as const) {
     const [completed] = await db.select().from(deliveries).where(filter);
     expect(completed.payload).toBeNull();
     expect(completed.decision?.outcome).toBe("retire");
+  });
+}
+
+for (const scenario of [
+  "invalid-cutoff",
+  "future-cutoff",
+  "before-install",
+  "wrong-shop",
+  "wrong-generation",
+  "new-pending",
+  "before-pending",
+  "missing-boundary",
+]) {
+  test(`quarantines an invalid lifecycle decision for ${scenario}`, async () => {
+    const f = fixture(scenario);
+    const pendingOnly = scenario === "before-pending";
+    const job = pendingOnly
+      ? { ...f.target, generation: randomUUID() }
+      : await f.install();
+    const addPending = () =>
+      db.insert(schema.pendingGrants).values({
+        ...job,
+        app: clientId,
+        generation: pendingOnly ? job.generation : randomUUID(),
+        startedAt: new Date(),
+      });
+    if (pendingOnly) await addPending();
+    if (scenario === "missing-boundary") {
+      await f.send("shop/redact", { shop_id: f.id, shop_domain: job.shop });
+    } else {
+      await f.send("app/uninstalled", {
+        id: scenario === "wrong-shop" ? f.id + 1 : f.id,
+        myshopify_domain: job.shop,
+      });
+    }
+    await drain(f, async () => {
+      if (scenario === "missing-boundary")
+        return { outcome: "redact", generation: job.generation };
+      if (scenario === "new-pending") await addPending();
+      let cutoff = new Date();
+      if (scenario === "invalid-cutoff") cutoff = new Date(NaN);
+      if (scenario === "future-cutoff") cutoff = new Date(Date.now() + 60_000);
+      if (scenario.startsWith("before-")) cutoff = new Date(0);
+      return {
+        outcome: "retire",
+        generation: scenario === "wrong-generation" ? randomUUID() : job.generation,
+        cutoff,
+      };
+    });
+    const [receipt] = await db
+      .select()
+      .from(schema.deliveries)
+      .where(eq(schema.deliveries.shop, job.shop));
+    expect(receipt.decision).toEqual({ outcome: "invalidDecision" });
+    expect(receipt.processedAt).toBeInstanceOf(Date);
+    expect(receipt.payload).toBeTruthy();
+    expect(f.seen).toEqual([]);
+    if (!pendingOnly) expect((await f.read()).status).toBe("active");
+    if (pendingOnly || scenario === "new-pending") {
+      const pending = await db
+        .select()
+        .from(schema.pendingGrants)
+        .where(eq(schema.pendingGrants.shop, job.shop));
+      expect(pending).toHaveLength(1);
+    }
   });
 }

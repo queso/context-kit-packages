@@ -324,17 +324,19 @@ export function webhookInbox(
             .from(pendingGrants)
             .where(pendingWhere(app, shop));
           if (
+            !(cutoff instanceof Date) ||
             !Number.isFinite(cutoff.getTime()) ||
             cutoff > new Date() ||
             (row && row.shopId !== shopId) ||
             pending?.generation !== expectedPending
           )
-            return;
+            return quarantine("invalidDecision");
           if (
             pending?.generation === generation &&
             (!job || row?.status === "uninstalled")
           ) {
-            if (cutoff < pending.startedAt) return;
+            if (cutoff < pending.startedAt)
+              return quarantine("invalidDecision");
             await tx.delete(pendingGrants).where(pendingWhere(app, shop));
             return complete("discardPending", generation);
           }
@@ -344,7 +346,7 @@ export function webhookInbox(
             job.generation !== generation ||
             cutoff < row.installedAt
           )
-            return;
+            return quarantine("invalidDecision");
           [boundary] = await tx
             .insert(retirements)
             .values({ app, shopId, ...job, cutoff })
@@ -357,7 +359,7 @@ export function webhookInbox(
             await tx.delete(pendingGrants).where(pendingWhere(app, shop));
           await handlers.uninstall({ ...event, job }, tx);
         }
-        if (!boundary) return;
+        if (!boundary) return quarantine("invalidDecision");
         if (topic === "shop/redact" && !boundary.redactionQueuedAt) {
           const { tenant, cutoff } = boundary;
           await handlers.redactShop(

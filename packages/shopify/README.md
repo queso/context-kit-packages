@@ -161,7 +161,7 @@ Every call reloads the active generation. Schedule `admin.ensureFresh()` for idl
 | temporary | Back off with jitter on timeout, throttling or server failure. Retry safe reads. Reconcile uncertain writes first. |
 | revoked | Refresh expired or Shopify returned invalid_grant. Credentials cleared, prompt for reauthorization. |
 | inactive | Stop stale, disconnected or mismatched work. Wait for server reconciliation before scheduling fresh work for a fenced generation. |
-| grant_recovery | Inspect the pending bind and follow the recovery procedure above. |
+| grant_recovery | After a worker refresh, pause jobs for the affected generation. Check whether the new expiry and encrypted credentials committed. If you cannot confirm the rotation, reconnect the shop before resuming. For a pending bind, follow the recovery procedure above. |
 | denied | Check network policy, grant, protected data approval and token validity. A single [HTTP refusal](https://shopify.dev/docs/api/usage/response-codes) doesn't prove revocation. |
 | invalid, configuration, graphql | Check inputs, expiring token setup or operation errors before retrying. |
 
@@ -182,7 +182,7 @@ export function POST(request: Request) {
 Run a separate durable inbox consumer with the same registration and encryption key. Poll `pendingWebhooks()` and call `processWebhook(id, handlers, reconcile)` for each receipt. The receipt ID is package-generated and stable across retries. Cursor through larger backlogs using `pendingWebhooks(100, lastReceipt)`, then start another sweep from the beginning. Isolate per-receipt failures and back off on repeated errors. Webhook ingress commits the encrypted receipt and returns HTTP 200 independently of token locks and handler execution. A lifecycle receipt immediately fences that app and shop while reconciliation is pending. Provision an ingress database pool that token work cannot exhaust.
 
 ```ts
-import type { Handlers } from "@context-kit/shopify";
+import type { Handlers, Reconcile } from "@context-kit/shopify";
 // Host-owned transactional outbox with unique IDs.
 const handlers: Handlers = {
   async uninstall({ id, job }, tx) {
@@ -202,8 +202,22 @@ const handlers: Handlers = {
   },
 };
 
-for (const { id } of await shopify().pendingWebhooks()) {
-  await shopify().processWebhook(id, handlers, reconcile);
+// Schedule repeated sweeps with backoff. Pass the host resolver described below.
+export async function sweepInbox(reconcile: Reconcile) {
+  const app = shopify();
+  let cursor: { id: string; receivedAt: Date } | undefined;
+  for (;;) {
+    const page = await app.pendingWebhooks(100, cursor);
+    for (const { id } of page) {
+      try {
+        await app.processWebhook(id, handlers, reconcile);
+      } catch {
+        console.error("Shopify receipt failed", id);
+      }
+    }
+    if (page.length < 100) return;
+    cursor = page[page.length - 1];
+  }
 }
 ```
 
@@ -211,7 +225,7 @@ The host supplies `reconcile` for `app/uninstalled` and `shop/redact`. Classic H
 
 Implement the resolver against an independent installation history. For example, correlate the signed shop ID and registered app with verified [Partner API uninstall events](https://shopify.dev/docs/api/partner/latest/enums/AppEventTypes) and the host's recorded generation intervals. Return `{ outcome: "retire", generation, cutoff }` for a confirmed end of the current generation, using the independently verified end time. A confirmed missed uninstall can use that decision on `shop/redact` and queue deletion in the same transaction. For a previously retired generation, return `{ outcome: "redact", generation }` only after confirming that generation is due for deletion. When an event could describe either of two uninstall cycles, reconcile retention separately against authoritative history and deadlines, and defer ambiguous receipts until their disposition is established. Return `ignore` when evidence establishes no action is needed and `defer` when evidence is incomplete. A transient Admin error, an expired access token or an unsigned header alone cannot justify a destructive decision. The package has no Partner API credentials and cannot infer freshness from identical classic bodies. Alert on unresolved receipts and provide an operator reconciliation path.
 
-Alert on `shopify_deliveries` rows with a non-null `processed_at` and a retained `payload`. These receipts are quarantined and excluded from polling. The decision outcome is `undecryptable` if the encrypted body cannot be opened or `invalidDecision` if the resolver requested redaction for an uninstall. No handler ran. Lifecycle receipts continue to block package access for the shop. Restore the correct key or repair the resolver, then reset `processed_at` and `decision` to NULL together for the affected app and receipt ID to retry. If recovery is impossible, independently reconcile installation state and any outstanding privacy obligations before recording the operator decision and clearing the encrypted payload to lift the fence.
+Alert on `shopify_deliveries` rows with a non-null `processed_at` and a retained `payload`. These receipts are quarantined and excluded from polling. The decision outcome is `undecryptable` if the encrypted body cannot be opened or `invalidDecision` if the resolver requested redaction for an uninstall, referenced a missing retirement boundary, supplied an invalid cutoff, or selected a shop or generation that no longer matches the installation or pending grant. No handler ran. Lifecycle receipts continue to block package access for the shop. Restore the correct key or verify the latest installation history and correct the resolver as needed, then reset `processed_at` and `decision` to NULL together for the affected app and receipt ID to retry. If recovery is impossible, independently reconcile installation state and any outstanding privacy obligations before recording the operator decision and clearing the encrypted payload to lift the fence.
 
 Handlers run in a database transaction. Throw on failure to leave the receipt pending and roll back the host outbox write. Keep these handlers short and move remote effects to the outbox consumer. Stop jobs by generation, fence your own in-flight writes, and invalidate caches. Requests already sent to Shopify may still execute. New package calls and results from a refresh that crosses a pending uninstall are fenced. Scope updates use the signed shop GID and payload timestamp as cache hints. Confirm actual grants with `missing` and a real operation probe.
 

@@ -80,6 +80,29 @@ export function createShopify(
       return fn(tx, row);
     });
   }
+  async function lockedGrant<T>(
+    shop: string,
+    fn: (
+      tx: Transaction,
+      row: Installation | undefined,
+      issue: ReturnType<typeof transport>["token"],
+    ) => Promise<T>,
+  ) {
+    let issued = false;
+    try {
+      return await locked(shop, (tx, row) =>
+        fn(tx, row, async (grant) => {
+          const result = await transport(config, shop).token(grant);
+          issued = true;
+          return result;
+        }),
+      );
+    } catch (error) {
+      // Shopify can invalidate the old grant before our update or commit fails.
+      if (issued) throw new ShopifyError("grant_recovery");
+      throw error;
+    }
+  }
   function credentials({ tenant, shop, generation }: Job) {
     return vault(key, JSON.stringify([app, tenant, shop, generation]));
   }
@@ -96,7 +119,7 @@ export function createShopify(
     { tenant, shop }: Target,
     generation?: string,
   ): Promise<Job> {
-    const job = await locked(shop, async (tx, row) => {
+    const job = await lockedGrant(shop, async (tx, row, issue) => {
       await checkFence(tx, shop);
       const [pending] = await tx
         .select()
@@ -124,7 +147,7 @@ export function createShopify(
         if (pending.refreshExpires <= new Date())
           throw new ShopifyError("revoked");
         const box = credentials(job);
-        const { tokens, ...expiry } = await transport(config, shop).token({
+        const { tokens, ...expiry } = await issue({
           grant_type: "refresh_token",
           refresh_token: box.open(pending.credentials).refresh,
         });
@@ -252,34 +275,23 @@ export function createShopify(
       return { generation, exchange: true };
     });
     if (attempt.exchange) {
-      let issued = false;
-      try {
-        await locked(shop, async (tx) => {
-          await checkFence(tx, shop);
-          const [pending] = await tx
-            .select()
-            .from(pendingGrants)
-            .where(pendingWhere(shop));
-          if (pending?.generation !== generation)
-            throw new ShopifyError("inactive");
-          const { tokens, ...expiry } = await transport(config, shop).token(
-            grant,
-          );
-          issued = true;
-          await tx
-            .update(pendingGrants)
-            .set({
-              ...expiry,
-              credentials: credentials({ tenant, shop, generation }).seal(
-                tokens,
-              ),
-            })
-            .where(pendingWhere(shop));
-        });
-      } catch (error) {
-        if (issued) throw new ShopifyError("grant_recovery");
-        throw error;
-      }
+      await lockedGrant(shop, async (tx, _row, issue) => {
+        await checkFence(tx, shop);
+        const [pending] = await tx
+          .select()
+          .from(pendingGrants)
+          .where(pendingWhere(shop));
+        if (pending?.generation !== generation)
+          throw new ShopifyError("inactive");
+        const { tokens, ...expiry } = await issue(grant);
+        await tx
+          .update(pendingGrants)
+          .set({
+            ...expiry,
+            credentials: credentials({ tenant, shop, generation }).seal(tokens),
+          })
+          .where(pendingWhere(shop));
+      });
     }
     return resumeBind({ tenant, shop }, attempt.generation);
   }
@@ -315,7 +327,7 @@ export function createShopify(
     if (fresh(grant.expires)) return box.open(grant.credentials).access;
 
     // Another worker may have rotated the grant while we waited for the lock.
-    const token = await locked(shop, async (tx, row) => {
+    const token = await lockedGrant(shop, async (tx, row, issue) => {
       await checkFence(tx, shop);
       if (
         !row ||
@@ -330,7 +342,7 @@ export function createShopify(
       try {
         if (row.refreshExpires.getTime() <= Date.now())
           throw new ShopifyError("revoked");
-        const { tokens, ...expiry } = await transport(config, shop).token({
+        const { tokens, ...expiry } = await issue({
           grant_type: "refresh_token",
           refresh_token: current.refresh,
         });
