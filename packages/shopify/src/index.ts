@@ -284,25 +284,37 @@ export function createShopify(
     return resumeBind({ tenant, shop }, attempt.generation);
   }
 
-  async function checkActive({ shop, tenant, generation }: Job) {
+  function activeWhere({ shop, tenant, generation }: Job) {
+    return and(
+      where(shop),
+      eq(table.tenant, tenant),
+      eq(table.generation, generation),
+      eq(table.status, "active"),
+      notExists(openFence(db, app, shop)),
+    );
+  }
+
+  async function checkActive(job: Job) {
     const [row] = await db
       .select({ generation: table.generation })
       .from(table)
-      .where(
-        and(
-          where(shop),
-          eq(table.tenant, tenant),
-          eq(table.generation, generation),
-          eq(table.status, "active"),
-          notExists(openFence(db, app, shop)),
-        ),
-      );
+      .where(activeWhere(job));
     if (!row) throw new ShopifyError("inactive");
   }
 
+  const fresh = (expires: Date) => expires.getTime() > Date.now() + 60000;
+
   async function access(job: Job) {
     const { shop, tenant, generation } = job;
-    await checkFence(db, shop);
+    const [grant] = await db
+      .select({ credentials: table.credentials, expires: table.expires })
+      .from(table)
+      .where(activeWhere(job));
+    if (!grant?.credentials) throw new ShopifyError("inactive");
+    const box = credentials(job);
+    if (fresh(grant.expires)) return box.open(grant.credentials).access;
+
+    // Another worker may have rotated the grant while we waited for the lock.
     const token = await locked(shop, async (tx, row) => {
       await checkFence(tx, shop);
       if (
@@ -313,9 +325,8 @@ export function createShopify(
         !row.credentials
       )
         throw new ShopifyError("inactive");
-      const box = credentials(job);
       const current = box.open(row.credentials);
-      if (row.expires.getTime() > Date.now() + 60000) return current.access;
+      if (fresh(row.expires)) return current.access;
       try {
         if (row.refreshExpires.getTime() <= Date.now())
           throw new ShopifyError("revoked");
@@ -349,6 +360,7 @@ export function createShopify(
     validate(shop);
     if (!/^[\w-]+\.[\w-]+\.[\w-]+$/.test(jwt))
       throw new ShopifyError("invalid");
+    // Shopify SDK decodeSessionToken verifies the HS256 signature and audience.
     const claims = await sdk.session.decodeSessionToken(jwt).catch(() => null);
     const now = Date.now() / 1000;
     if (
@@ -416,21 +428,18 @@ export function createShopify(
     client(job: Job) {
       const ref = { ...job };
       const api = transport(config, ref.shop);
+      async function query<T>(document: string, variables?: Record<string, unknown>) {
+        const result = await api.query<T>(await access(ref), document, variables);
+        await checkActive(ref);
+        return result;
+      }
       return {
         async ensureFresh() {
           await access(ref);
         },
-        async query<T>(query: string, variables?: Record<string, unknown>) {
-          const result = await api.query<T>(
-            await access(ref),
-            query,
-            variables,
-          );
-          await checkActive(ref);
-          return result;
-        },
+        query,
         async missing(required: string[]) {
-          const result = await this.query<Identity>(identity);
+          const result = await query<Identity>(identity);
           return missingScopes(
             result.currentAppInstallation.accessScopes.map((s) => s.handle),
             required,

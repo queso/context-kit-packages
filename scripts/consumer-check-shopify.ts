@@ -9,9 +9,9 @@ if (!process.env.SHOPIFY_TEST_DATABASE_URL)
   throw Error(
     "Set SHOPIFY_TEST_DATABASE_URL to a disposable Postgres database",
   );
-const dir = mkdtempSync(join(tmpdir(), "shopify-consumer-"));
 const pkg = join(import.meta.dir, "../packages/shopify");
 const manifest = await Bun.file(join(pkg, "package.json")).json();
+const dir = mkdtempSync(join(tmpdir(), "shopify-consumer-"));
 try {
   await $`bun pm pack --destination ${dir} --quiet`.cwd(pkg);
   await Bun.write(
@@ -26,7 +26,12 @@ try {
         "react-dom": "19.3.0",
         "@types/react": "^19.3.0",
         "@types/node": "^26.0.0",
-        ...manifest.devDependencies,
+        "@types/bun": "^1.3.9",
+        "@electric-sql/pglite": "^0.5.12",
+        "drizzle-kit": "^0.31.10",
+        "drizzle-orm": "^0.45.2",
+        postgres: "^3.4.9",
+        typescript: "^5.7.0",
       },
     }),
   );
@@ -42,8 +47,8 @@ try {
   await Bun.write(
     join(dir, "shopify.test.ts"),
     tests
-      .replace('"./index"', '"@context-kit/shopify"')
-      .replace('"./schema/postgres"', '"@context-kit/shopify/schema/postgres"'),
+      .replaceAll('"./index"', '"@context-kit/shopify"')
+      .replaceAll('"./schema/postgres"', '"@context-kit/shopify/schema/postgres"'),
   );
   await $`SHOPIFY_TEST_MIGRATIONS=./drizzle bun test --timeout 30000`.cwd(dir);
   await Bun.write(

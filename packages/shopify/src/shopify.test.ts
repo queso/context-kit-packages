@@ -47,7 +47,7 @@ afterAll(async () => {
 const secret = "test-secret";
 const clientId = "app";
 const now = () => Math.floor(Date.now() / 1000);
-function jwt(shop: string, overrides = {}) {
+function jwt(shop: string, overrides = {}, signingKey = secret) {
   const dest = "https://" + shop;
   const encoded = [
     { alg: "HS256", typ: "JWT" },
@@ -67,7 +67,7 @@ function jwt(shop: string, overrides = {}) {
   return (
     encoded +
     "." +
-    createHmac("sha256", secret).update(encoded).digest("base64url")
+    createHmac("sha256", signingKey).update(encoded).digest("base64url")
   );
 }
 
@@ -218,6 +218,15 @@ function fixture(name: string) {
   };
 }
 
+test("verifySession rejects a valid-looking session signed with a different key", async () => {
+  const { app, target } = fixture("signature");
+  const { shop } = target;
+  expect(await app.verifySession(shop, jwt(shop))).toEqual({ shop, userId: "123" });
+  await expect(
+    app.verifySession(shop, jwt(shop, {}, "wrong-key")),
+  ).rejects.toMatchObject({ code: "invalid" });
+});
+
 test("session, origin and verified Admin identity must agree before binding", async () => {
   const { target, app, state, read, install } = fixture("claims");
   for (const token of [
@@ -269,6 +278,25 @@ test("standalone callback verifies HMAC, expected shop and one-time user state",
     code: "invalid",
   });
 });
+test("fresh worker queries skip transactions and respect pending lifecycle receipts", async () => {
+  const f = fixture("fresh");
+  const job = await f.install();
+  await f.app.client(job).ensureFresh();
+  const readOnly = new Proxy(db, {
+    get(target, prop, receiver) {
+      if (prop === "transaction") throw Error("unexpected transaction");
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  const client = createShopify({ ...f.config, db: readOnly }).client(job);
+  expect(await client.query("{shop{id}}")).toMatchObject({ shop: { id: f.shopId } });
+  await f.send("app/uninstalled", { id: f.id, myshopify_domain: job.shop });
+  const calls = f.state.calls;
+  await expect(client.query("{shop{id}}")).rejects.toMatchObject({ code: "inactive" });
+  expect(f.state.calls).toBe(calls);
+  await drain(f, retire(job.generation));
+});
+
 test("two tenants, encrypted tokens, workers serialize refresh and check live grants", async () => {
   const a = fixture("alpha"),
     b = fixture("beta");
@@ -297,10 +325,9 @@ test("two tenants, encrypted tokens, workers serialize refresh and check live gr
     shop: { id: b.shopId },
   });
   a.state.grants = ["write_products", "read_fulfillments"];
+  const { missing } = a.app.client(job);
   expect(
-    await a.app
-      .client(job)
-      .missing(["read_products", "read_orders", "read_fulfillments"]),
+    await missing(["read_products", "read_orders", "read_fulfillments"]),
   ).toEqual(["read_orders"]);
   await expect(
     a.app.client(job).query("{orders(first:1){nodes{id}}}"),
@@ -350,6 +377,14 @@ test("durable receipts, signed scopes, retryable outbox and replay across reinst
   expect((await f.send(topic, payload, "bad", undefined, true)).status).toBe(
     401,
   );
+  for (const shop_id of [undefined, f.id]) {
+    const response = await f.send("app/scopes_update", {
+      shop_id,
+      current: ["write_orders"],
+      updated_at: new Date().toISOString(),
+    });
+    expect(response.status).toBe(401);
+  }
   await f.send("app/scopes_update", {
     shop_id: f.shopId,
     current: ["read_orders"],
@@ -685,3 +720,50 @@ test("ciphertext cannot be moved between installations", async () => {
   await expect(b.app.client(job).ensureFresh()).rejects.toThrow();
   expect(b.state.refreshes).toBe(0);
 });
+
+for (const outcome of ["invalidDecision", "undecryptable"] as const) {
+  test(`quarantines ${outcome} once and keeps uninstall fenced until recovery`, async () => {
+    const f = fixture(outcome.toLowerCase());
+    const job = await f.install();
+    await f.send("app/uninstalled", { id: f.id, myshopify_domain: job.shop });
+    const deliveries = schema.deliveries;
+    const [receipt] = await db
+      .select()
+      .from(deliveries)
+      .where(eq(deliveries.shop, job.shop));
+    const worker =
+      outcome === "undecryptable"
+        ? createShopify({ ...f.config, key: randomBytes(32) })
+        : f.app;
+    let calls = 0;
+    await worker.processWebhook(receipt.id, f.handlers, async () => {
+      calls++;
+      return { outcome: "redact", generation: job.generation };
+    });
+    expect(calls).toBe(outcome === "undecryptable" ? 0 : 1);
+    const filter = eq(deliveries.id, receipt.id);
+    const [failed] = await db.select().from(deliveries).where(filter);
+    expect(failed.decision).toEqual({ outcome });
+    expect(failed.processedAt).toBeInstanceOf(Date);
+    expect(failed.payload).toBe(receipt.payload);
+    expect(await f.app.pendingWebhooks()).not.toContainEqual({
+      id: receipt.id,
+      receivedAt: receipt.receivedAt,
+    });
+    await f.app.processWebhook(receipt.id, f.handlers, ignore);
+    expect(f.seen).toEqual([]);
+    await expect(f.app.client(job).ensureFresh()).rejects.toMatchObject({
+      code: "inactive",
+    });
+
+    await db
+      .update(deliveries)
+      .set({ processedAt: null, decision: null })
+      .where(filter);
+    await drain(f, retire(job.generation));
+    expect(f.seen).toEqual(["stop"]);
+    const [completed] = await db.select().from(deliveries).where(filter);
+    expect(completed.payload).toBeNull();
+    expect(completed.decision?.outcome).toBe("retire");
+  });
+}

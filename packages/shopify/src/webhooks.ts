@@ -4,7 +4,7 @@ import {
   randomUUID,
   timingSafeEqual,
 } from "node:crypto";
-import { and, eq, gt, inArray, isNull, ne, or } from "drizzle-orm";
+import { and, eq, gt, inArray, isNotNull, isNull, ne, or } from "drizzle-orm";
 import type { PgDatabase } from "drizzle-orm/pg-core";
 import { validShop, vault } from "./transport";
 import type { Installation, Job, Transaction } from "./index";
@@ -72,7 +72,8 @@ export function openFence(db: Database, app: string, shop: string) {
       and(
         eq(deliveries.app, app),
         eq(deliveries.shop, shop),
-        isNull(deliveries.processedAt),
+        // Quarantined receipts retain their encrypted payload and fence.
+        or(isNull(deliveries.processedAt), isNotNull(deliveries.payload)),
         inArray(deliveries.topic, lifecycle),
       ),
     )
@@ -191,7 +192,13 @@ export function webhookInbox(
       .where(receiptWhere(app, id));
     if (!receipt?.payload || receipt.processedAt) return;
     const { shop, shopId, topic, fingerprint } = receipt;
-    const payload = bodyVault(id).open(receipt.payload);
+    let payload: Payload | undefined;
+    try {
+      payload = bodyVault(id).open(receipt.payload);
+    } catch {
+      // Quarantine below under the same lock as successful processing.
+      payload = undefined;
+    }
     const isLifecycle = topic === "app/uninstalled" || topic === "shop/redact";
     const matchingRetirements = shopId
       ? and(
@@ -205,7 +212,7 @@ export function webhookInbox(
     // the token lock. Revalidate the chosen generation before applying a decision.
     let decision: Awaited<ReturnType<Reconcile>> | undefined;
     let expectedPending: string | undefined;
-    if (isLifecycle && shopId) {
+    if (payload && isLifecycle && shopId) {
       const [[row], [pending], retired, seen] = await Promise.all([
         db.select().from(installations).where(shopWhere(app, shop)),
         db.select().from(pendingGrants).where(pendingWhere(app, shop)),
@@ -267,7 +274,19 @@ export function webhookInbox(
         .select()
         .from(deliveries)
         .where(receiptWhere(app, id));
-      if (!pendingReceipt || pendingReceipt.processedAt) return;
+      if (
+        !pendingReceipt ||
+        pendingReceipt.processedAt ||
+        pendingReceipt.payload !== receipt.payload
+      )
+        return;
+      const quarantine = async (outcome: "undecryptable" | "invalidDecision") => {
+        await tx
+          .update(deliveries)
+          .set({ decision: { outcome }, processedAt: new Date() })
+          .where(receiptWhere(app, id));
+      };
+      if (!payload) return quarantine("undecryptable");
       const complete = async (outcome: string, generation?: string) => {
         await tx
           .update(deliveries)
@@ -287,7 +306,8 @@ export function webhookInbox(
       if (decision && shopId) {
         if (decision.outcome === "ignore") return complete("ignore");
         if (decision.outcome === "defer") return;
-        if (decision.outcome === "redact" && topic !== "shop/redact") return;
+        if (decision.outcome === "redact" && topic !== "shop/redact")
+          return quarantine("invalidDecision");
         const { generation } = decision;
         const boundaryWhere = and(
           matchingRetirements,
