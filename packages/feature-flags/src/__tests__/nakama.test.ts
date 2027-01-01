@@ -203,6 +203,14 @@ describe("ETags", () => {
     expect(s.logs).toEqual([]);
   });
 
+  test("an ETag header without a value is no ETag", () => {
+    const s = server((sent) => ({ ...(answer(good) as Exclude<Answer, string>)(sent), headers: { Etag: [] } }));
+    s.vm().flags.get(s.nk, "new-page");
+    s.run(11);
+    expect(s.requests).toHaveLength(2);
+    expect(s.requests[1]!.headers).not.toHaveProperty("If-None-Match");
+  });
+
   test("after a failure it asks for everything again, and the log is right", () => {
     const wrong = { ...good, "mail-sender": "apy" };
     const s = server(withETag(wrong));

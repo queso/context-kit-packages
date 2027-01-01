@@ -112,7 +112,7 @@ function etagOf(response: nkruntime.HttpResponse): string {
   // An object with a list for each name. The type in nakama-runtime says string[].
   const headers = (response.headers || {}) as unknown as { [name: string]: string[] };
   for (const name of Object.keys(headers)) {
-    if (name.toLowerCase() === "etag") return String(headers[name]![0]);
+    if (name.toLowerCase() === "etag") return headers[name]![0] || "";
   }
   return "";
 }
