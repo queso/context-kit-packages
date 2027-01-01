@@ -441,7 +441,9 @@ test("durable receipts, signed scopes, retryable outbox and replay across reinst
     orders_to_redact: [],
   });
   await drain(f);
-  expect(f.seen).toEqual(["scopes", "stop", "stop", "export", "customer"]);
+  expect(f.seen.slice(0, 3)).toEqual(["scopes", "stop", "stop"]);
+  // Receipts in the same millisecond are ordered by random UUID.
+  expect(f.seen.slice(3).sort()).toEqual(["customer", "export"]);
 });
 
 test("queued redaction keeps its boundary after reinstall and delayed replay after two uninstalls", async () => {
