@@ -3,10 +3,17 @@ import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { PGlite } from "@electric-sql/pglite";
 import { drizzle } from "drizzle-orm/pglite";
 import { drizzle as postgresDb } from "drizzle-orm/postgres-js";
-import { eq, sql } from "drizzle-orm";
+import { migrate } from "drizzle-orm/postgres-js/migrator";
+import { and, eq, lte, sql } from "drizzle-orm";
+import { pgTable, text, timestamp } from "drizzle-orm/pg-core";
 import postgres from "postgres";
 import { generateDrizzleJson, generateMigration } from "drizzle-kit/api";
-import { createShopify, type Handlers } from "./index";
+import {
+  createShopify,
+  type Handlers,
+  type Reconcile,
+  type Redaction,
+} from "./index";
 import * as schema from "./schema/postgres";
 
 const uri = process.env.SHOPIFY_TEST_DATABASE_URL;
@@ -15,6 +22,15 @@ const pg = uri && postgres(uri, { connection: { search_path: namespace } });
 const db = pg ? postgresDb(pg) : drizzle(new PGlite());
 beforeAll(async () => {
   if (pg) await pg`create schema ${pg(namespace)}`;
+  const migrationsFolder = process.env.SHOPIFY_TEST_MIGRATIONS;
+  if (migrationsFolder) {
+    if (!pg) throw Error("Generated migration test requires Postgres");
+    await migrate(postgresDb(pg), {
+      migrationsFolder,
+      migrationsSchema: namespace,
+    });
+    return;
+  }
   const migration = await generateMigration(
     generateDrizzleJson({}),
     generateDrizzleJson(schema),
@@ -66,6 +82,9 @@ function fixture(name: string) {
     calls: 0,
     grants: ["write_products"],
     wrongShop: false,
+    grantsIssued: 0,
+    identityTimeout: false,
+    beforeRefresh: undefined as (() => Promise<void>) | undefined,
   };
   const config = {
     db,
@@ -82,6 +101,7 @@ function fixture(name: string) {
         if (body.grant_type === "refresh_token") {
           expect(body.refresh_token).toBe("refresh-" + name);
           state.refreshes++;
+          await state.beforeRefresh?.();
           await Bun.sleep(15);
           if (state.failure)
             return Response.json(
@@ -91,6 +111,7 @@ function fixture(name: string) {
         } else {
           expect(body.expiring).toBe("1");
           expect(body.code || body.subject_token).toBeTruthy();
+          state.grantsIssued++;
         }
         return Response.json({
           access_token: "access-" + name,
@@ -100,6 +121,8 @@ function fixture(name: string) {
           scope: "read_orders",
         });
       }
+      if (state.identityTimeout)
+        throw new DOMException("timeout", "TimeoutError");
       expect(new Headers(init.headers).get("X-Shopify-Access-Token")).toBe(
         "access-" + name,
       );
@@ -134,6 +157,7 @@ function fixture(name: string) {
         .where(eq(schema.installations.shop, target.shop))
     )[0];
   const seen: string[] = [];
+  const boundaries: Redaction[] = [];
   const handlers: Handlers = {
     async uninstall() {
       seen.push("stop");
@@ -147,7 +171,8 @@ function fixture(name: string) {
     async redactCustomer() {
       seen.push("customer");
     },
-    async redactShop() {
+    async redactShop({ boundary }) {
+      boundaries.push(boundary);
       seen.push("shop");
     },
   };
@@ -157,9 +182,10 @@ function fixture(name: string) {
     delivery: string = randomUUID(),
     time = new Date(Date.now() + 1000),
     bad = false,
+    receiver = app,
   ) {
     const body = JSON.stringify(data, null, 2);
-    return app.webhook(
+    return receiver.webhook(
       new Request("https://app.example/hook", {
         method: "POST",
         body: bad ? body + " " : body,
@@ -173,7 +199,6 @@ function fixture(name: string) {
             .digest("base64"),
         },
       }),
-      handlers,
     );
   }
   return {
@@ -186,6 +211,7 @@ function fixture(name: string) {
     send,
     handlers,
     seen,
+    boundaries,
     id,
     shopId,
     installationId,
@@ -298,35 +324,76 @@ test("temporary and network policy failures preserve the grant, invalid_grant co
     code: "inactive",
   });
 });
-test("raw bytes, signed shop, rollback, retries, scopes, uninstall, privacy and reinstall", async () => {
+const ignore: Reconcile = async () => ({ outcome: "ignore" });
+function retire(generation: string): Reconcile {
+  return async () => ({ outcome: "retire", generation, cutoff: new Date() });
+}
+function redact(generation: string): Reconcile {
+  return async () => ({ outcome: "redact", generation });
+}
+async function drain(f: ReturnType<typeof fixture>, reconcile = ignore) {
+  const pending = await f.app.pendingWebhooks();
+  const receipts = await db
+    .select({ id: schema.deliveries.id })
+    .from(schema.deliveries)
+    .where(eq(schema.deliveries.shop, f.target.shop));
+  const ids = new Set(receipts.map(({ id }) => id));
+  for (const { id } of pending)
+    if (ids.has(id)) await f.app.processWebhook(id, f.handlers, reconcile);
+}
+
+test("durable receipts, signed scopes, retryable outbox and replay across reinstall", async () => {
   const f = fixture("events");
-  const old = f.app.client(await f.install());
+  const old = await f.install();
   const payload = { id: f.id, myshopify_domain: f.target.shop };
   const topic = "app/uninstalled";
   expect((await f.send(topic, payload, "bad", undefined, true)).status).toBe(
     401,
   );
-  expect((await f.send(topic, { ...payload, id: 1 })).status).toBe(401);
   await f.send("app/scopes_update", {
     shop_id: f.shopId,
-    admin_graphql_api_id: f.installationId,
     current: ["read_orders"],
     updated_at: new Date(Date.now() + 500).toISOString(),
   });
+  await drain(f);
   expect((await f.read()).scopes).toEqual(["read_orders"]);
+
+  expect((await f.send(topic, payload, "retry")).status).toBe(200);
+  expect((await f.send(topic, payload, "retry")).status).toBe(200);
+  expect(await f.app.pendingWebhooks()).toHaveLength(1);
   const stop = f.handlers.uninstall;
   f.handlers.uninstall = async () => {
     throw Error("queue down");
   };
-  await expect(f.send(topic, payload, "retry")).rejects.toThrow("queue down");
+  await expect(drain(f, retire(old.generation))).rejects.toThrow("queue down");
   expect((await f.read()).status).toBe("active");
+  await expect(f.app.client(old).ensureFresh()).rejects.toMatchObject({
+    code: "inactive",
+  });
   f.handlers.uninstall = stop;
-  await Promise.all([
-    f.send(topic, payload, "retry"),
-    f.send(topic, payload, "retry"),
-  ]);
+  await drain(f, retire(old.generation));
   expect((await f.read()).credentials).toBeNull();
-  await expect(old.ensureFresh()).rejects.toMatchObject({ code: "inactive" });
+
+  const next = await f.install();
+  await f.send(topic, payload, "new-headers", new Date(Date.now() + 20_000));
+  await drain(f, async ({ current, previous }) => {
+    expect(current?.generation).toBe(next.generation);
+    expect(previous).toContainEqual({
+      outcome: "retire",
+      generation: old.generation,
+    });
+    return { outcome: "ignore" }; // independently established the current install is live
+  });
+  await expect(f.app.client(old).ensureFresh()).rejects.toMatchObject({
+    code: "inactive",
+  });
+  await f.app.client(next).ensureFresh();
+
+  // Identical signed content can accompany a real later uninstall.
+  await f.send(topic, payload, "legitimate-second-cycle");
+  await drain(f, retire(next.generation));
+  expect((await f.read()).status).toBe("uninstalled");
+
   const privacy = { shop_id: f.id, shop_domain: f.target.shop };
   await f.send("customers/data_request", {
     ...privacy,
@@ -338,34 +405,272 @@ test("raw bytes, signed shop, rollback, retries, scopes, uninstall, privacy and 
     customer: { id: 2 },
     orders_to_redact: [],
   });
+  await drain(f);
+  expect(f.seen).toEqual(["scopes", "stop", "stop", "export", "customer"]);
+});
+
+test("queued redaction keeps its boundary after reinstall and delayed replay after two uninstalls", async () => {
+  const f = fixture("redaction");
+  const privacy = { shop_id: f.id, shop_domain: f.target.shop };
+  const uninstalled = { id: f.id, myshopify_domain: f.target.shop };
+  const date = (name: string) =>
+    timestamp(name, { withTimezone: true }).notNull();
+  const outbox = pgTable("fixture_redaction_outbox", {
+    id: text("id").primaryKey(),
+    tenant: text("tenant").notNull(),
+    shop: text("shop").notNull(),
+    shopId: text("shop_id").notNull(),
+    generation: text("generation").notNull(),
+    cutoff: date("cutoff"),
+  });
+  const records = pgTable("fixture_shop_records", {
+    id: text("id").primaryKey(),
+    tenant: text("tenant").notNull(),
+    shop: text("shop").notNull(),
+    generation: text("generation").notNull(),
+    createdAt: date("created_at"),
+  });
+  await db.execute(sql`create table fixture_redaction_outbox (
+    id text primary key, tenant text not null, shop text not null, shop_id text not null,
+    generation text not null, cutoff timestamptz not null)`);
+  await db.execute(sql`create table fixture_shop_records (
+    id text primary key, tenant text not null, shop text not null, generation text not null,
+    created_at timestamptz not null)`);
+  const recordBoundary = f.handlers.redactShop;
+  f.handlers.redactShop = async (event, tx) => {
+    await tx.insert(outbox).values({ id: event.id, ...event.boundary });
+    await recordBoundary(event, tx);
+  };
+
+  const first = await f.install();
+  await f.send("shop/redact", privacy); // missed uninstall
+  await drain(f, retire(first.generation));
   const next = await f.install();
-  await f.send(topic, payload, "late", new Date(0));
-  await f.send(topic, payload, "retry");
-  await expect(old.ensureFresh()).rejects.toMatchObject({ code: "inactive" });
+  const [queued] = await db.select().from(outbox);
+  const firstBoundary = f.boundaries[0];
+  expect(queued).toMatchObject({
+    ...firstBoundary,
+    ...first,
+    shopId: f.shopId,
+  });
+  await db.insert(records).values([
+    { ...first, id: "retired", createdAt: queued.cutoff },
+    {
+      ...first,
+      id: "past-cutoff",
+      createdAt: new Date(queued.cutoff.getTime() + 1),
+    },
+    { ...next, id: "reinstalled", createdAt: queued.cutoff },
+  ]);
+  await db
+    .delete(records)
+    .where(
+      and(
+        eq(records.tenant, queued.tenant),
+        eq(records.shop, queued.shop),
+        eq(records.generation, queued.generation),
+        lte(records.createdAt, queued.cutoff),
+      ),
+    );
+  expect(
+    (await db.select({ id: records.id }).from(records).orderBy(records.id)).map(
+      ({ id }) => id,
+    ),
+  ).toEqual(["past-cutoff", "reinstalled"]);
   await f.app.client(next).ensureFresh();
-  await f.send(topic, payload);
-  await f.send("shop/redact", privacy);
-  expect(await f.read()).toBeUndefined();
-  expect(f.seen).toEqual([
-    "scopes",
-    "stop",
-    "export",
-    "customer",
-    "stop",
-    "shop",
+
+  await f.send("app/uninstalled", uninstalled);
+  await drain(f, retire(next.generation));
+  await f.send("shop/redact", privacy, "replayed-after-second-uninstall");
+  await drain(f, async ({ previous, retired }) => {
+    expect(previous).toContainEqual({
+      outcome: "redact",
+      generation: first.generation,
+    });
+    expect(retired.map(({ generation }) => generation)).toEqual(
+      expect.arrayContaining([first.generation, next.generation]),
+    );
+    return { outcome: "defer" };
+  });
+  expect(f.boundaries).toEqual([firstBoundary]);
+  expect(await f.app.pendingWebhooks()).toHaveLength(1);
+  await drain(f, redact(first.generation));
+  expect(f.boundaries).toEqual([firstBoundary]);
+  await f.send(
+    "shop/redact",
+    privacy,
+    "independently-confirmed-second-redaction",
+  );
+  await drain(f, redact(next.generation));
+  expect(f.boundaries.map(({ generation }) => generation)).toEqual([
+    first.generation,
+    next.generation,
   ]);
 });
 
-test("shop redaction survives a missed uninstall and ignores a pre-install delivery", async () => {
-  const f = fixture("missed");
-  await f.install();
-  const payload = { shop_id: f.id, shop_domain: f.target.shop };
-  await f.send("shop/redact", payload, "old-redaction", new Date(0));
-  expect(f.seen).toEqual([]);
-  await f.send("shop/redact", payload, "redaction");
-  await f.send("shop/redact", payload, "redaction");
-  expect(f.seen).toEqual(["stop", "shop"]);
-  expect(await f.read()).toBeUndefined();
+test("encrypted replacement survives an OAuth identity timeout and resumes without the code", async () => {
+  const f = fixture("pending");
+  const old = await f.install();
+  const q = `code=abc&shop=${f.target.shop}&state=nonce&timestamp=${now()}`;
+  const url = new URL(
+    "https://app.example/callback?" +
+      q +
+      "&hmac=" +
+      createHmac("sha256", secret).update(q).digest("hex"),
+  );
+  let consumes = 0;
+  f.state.identityTimeout = true;
+  await expect(
+    f.app.callback(f.target, url, async () => ++consumes === 1),
+  ).rejects.toMatchObject({ code: "temporary" });
+  expect(consumes).toBe(1);
+  const [pending] = await db
+    .select()
+    .from(schema.pendingGrants)
+    .where(eq(schema.pendingGrants.shop, f.target.shop));
+  expect(pending.credentials).toBeTruthy();
+  expect(pending.credentials).not.toContain("refresh-pending");
+  expect((await f.read()).credentials).toBeNull();
+  await expect(f.app.client(old).ensureFresh()).rejects.toMatchObject({
+    code: "inactive",
+  });
+  await expect(f.app.client(pending).ensureFresh()).rejects.toMatchObject({
+    code: "inactive",
+  });
+  await expect(
+    f.app.resumeBind({ ...f.target, tenant: "other" }),
+  ).rejects.toMatchObject({ code: "inactive" });
+  f.state.identityTimeout = false;
+  const job = await createShopify(f.config).resumeBind(f.target);
+  expect(job.generation).toBe(pending.generation);
+  expect(f.state.grantsIssued).toBe(2);
+  await f.app.client(job).ensureFresh();
+});
+
+test("a failed post-exchange write leaves the old grant fenced and needs fresh authorization", async () => {
+  const f = fixture("failed-write");
+  const old = await f.install();
+  await db.execute(sql`alter table shopify_pending_grants add constraint fixture_no_grant
+    check (shop <> 'failed-write.myshopify.com' or credentials is null)`);
+  try {
+    await expect(f.install()).rejects.toMatchObject({ code: "grant_recovery" });
+    expect(f.state.grantsIssued).toBe(2);
+    expect((await f.read()).credentials).toBeNull();
+    await expect(f.app.resumeBind(f.target)).rejects.toMatchObject({
+      code: "grant_recovery",
+    });
+    await expect(f.app.client(old).ensureFresh()).rejects.toMatchObject({
+      code: "inactive",
+    });
+  } finally {
+    await db.execute(
+      sql`alter table shopify_pending_grants drop constraint fixture_no_grant`,
+    );
+  }
+  const next = await f.install();
+  expect(next.generation).not.toBe(old.generation);
+  await f.app.client(next).ensureFresh();
+});
+
+test.skipIf(!uri)(
+  "separate Postgres connection acknowledges and fences uninstall during blocked refresh",
+  async () => {
+    const f = fixture("blocked");
+    const job = await f.install();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    f.state.beforeRefresh = async () => {
+      entered.resolve();
+      await release.promise;
+    };
+    const ingress = postgres(uri!, {
+      max: 1,
+      connection: { search_path: namespace },
+    });
+    const receiver = createShopify({ ...f.config, db: postgresDb(ingress) });
+    const query = f.app
+      .client(job)
+      .query("{shop{id}}")
+      .catch((error) => error);
+    try {
+      await entered.promise;
+      const payload = { id: f.id, myshopify_domain: job.shop };
+      const send = () =>
+        f.send(
+          "app/uninstalled",
+          payload,
+          "blocked-retry",
+          undefined,
+          false,
+          receiver,
+        );
+      const deadline = AbortSignal.timeout(4000);
+      const timeout = new Promise<never>((_, reject) =>
+        deadline.addEventListener(
+          "abort",
+          () => reject(Error("Webhook missed deadline")),
+          { once: true },
+        ),
+      );
+      for (let retry = 0; retry < 2; retry++) {
+        expect((await Promise.race([send(), timeout])).status).toBe(200);
+      }
+      expect(await receiver.pendingWebhooks()).toHaveLength(1);
+      // Only release the Shopify response after durable acknowledgement and retry.
+      release.resolve();
+      expect(await query).toMatchObject({ code: "inactive" });
+      expect(f.state.calls).toBe(3); // exchange, identity, blocked refresh; no worker query
+      await drain(f, retire(job.generation));
+      expect((await f.read()).credentials).toBeNull();
+      await expect(f.app.client(job).ensureFresh()).rejects.toMatchObject({
+        code: "inactive",
+      });
+    } finally {
+      release.resolve();
+      await query;
+      await ingress.end();
+    }
+  },
+);
+
+test("ListOnce UI rollback retains the single refresh owner and leaves untouched installs usable", async () => {
+  const moved = fixture("listonce-moved");
+  const untouched = fixture("listonce-untouched");
+  const job = await moved.install();
+  // This map represents persisted connection ownership, independent of UI rollout.
+  const owners = new Map([[job.shop, job]]);
+  let newBinds = true;
+  const bindNew = async () => {
+    if (!newBinds) throw Error("New binds are paused");
+    const next = await moved.install();
+    owners.set(next.shop, next);
+  };
+  const legacyRefresh = async (shop: string) => {
+    if (owners.has(shop)) throw Error("Package owns this connection");
+    const { config } = untouched;
+    return config.fetch(`https://${shop}/admin/oauth/access_token`, {
+      body: JSON.stringify({
+        grant_type: "refresh_token",
+        refresh_token: "refresh-listonce-untouched",
+      }),
+    });
+  };
+  const run = async (shop: string) => {
+    const owner = owners.get(shop);
+    if (owner) return createShopify(moved.config).client(owner).ensureFresh();
+    return legacyRefresh(shop);
+  };
+  await run(untouched.target.shop);
+  newBinds = false;
+  await expect(bindNew()).rejects.toThrow("New binds are paused");
+  await Promise.all([run(job.shop), run(job.shop), run(untouched.target.shop)]);
+  await expect(legacyRefresh(job.shop)).rejects.toThrow(
+    "Package owns this connection",
+  );
+  expect(moved.state.refreshes).toBe(1);
+  expect(untouched.state.refreshes).toBe(2);
+  expect(owners.get(job.shop)).toEqual(job);
+  expect((await moved.read()).status).toBe("active");
 });
 
 test("ciphertext cannot be moved between installations", async () => {

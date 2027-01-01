@@ -45,7 +45,7 @@ try {
       .replace('"./index"', '"@context-kit/shopify"')
       .replace('"./schema/postgres"', '"@context-kit/shopify/schema/postgres"'),
   );
-  await $`bun test --timeout 30000`.cwd(dir);
+  await $`SHOPIFY_TEST_MIGRATIONS=./drizzle bun test --timeout 30000`.cwd(dir);
   await Bun.write(
     join(dir, "app/api/webhooks/shopify/route.ts"),
     `
@@ -58,8 +58,7 @@ try {
         db: drizzle(process.env.SHOPIFY_TEST_DATABASE_URL!, {schema}),
         key: Buffer.alloc(32), secret:"fixture", clientId:"fixture", hostName:"app.example", apiVersion:"2026-10",
       });
-      const unused = async () => { throw new Error("fixture"); };
-      return app.webhook(request,{uninstall:unused, dataRequest:unused, redactShop:unused, redactCustomer:unused});
+      return app.webhook(request);
     }
   `,
   );

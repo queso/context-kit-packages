@@ -1,9 +1,13 @@
 import "@shopify/shopify-api/adapters/node";
 import { shopifyApi, ApiVersion, LogSeverity } from "@shopify/shopify-api";
 import { randomUUID } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, notExists, sql } from "drizzle-orm";
 import type { PgDatabase } from "drizzle-orm/pg-core";
-import { installations as table } from "./schema/postgres";
+import {
+  installations as table,
+  pendingGrants,
+  retirements,
+} from "./schema/postgres";
 import {
   type Config,
   ShopifyError,
@@ -11,10 +15,10 @@ import {
   validate,
   vault,
 } from "./transport";
-import { receive, type Handlers } from "./webhooks";
+import { openFence, webhookInbox } from "./webhooks";
 
 export { ShopifyError };
-export type { Handlers };
+export type { Handlers, Reconcile, Redaction } from "./webhooks";
 export type Target = { tenant: string; shop: string };
 export type Job = Target & { generation: string };
 export type Transaction = Parameters<
@@ -79,49 +83,228 @@ export function createShopify(
   function credentials({ tenant, shop, generation }: Job) {
     return vault(key, JSON.stringify([app, tenant, shop, generation]));
   }
+  const pendingWhere = (shop: string) =>
+    and(eq(pendingGrants.app, app), eq(pendingGrants.shop, shop));
+  const inbox = webhookInbox(db, app, secret, key, locked);
+
+  async function checkFence(database: PgDatabase<any, any>, shop: string) {
+    if ((await openFence(database, app, shop)).length)
+      throw new ShopifyError("inactive");
+  }
+
+  async function resumeBind(
+    { tenant, shop }: Target,
+    generation?: string,
+  ): Promise<Job> {
+    const job = await locked(shop, async (tx, row) => {
+      await checkFence(tx, shop);
+      const [pending] = await tx
+        .select()
+        .from(pendingGrants)
+        .where(pendingWhere(shop));
+      if (
+        !pending ||
+        pending.tenant !== tenant ||
+        (generation && pending.generation !== generation)
+      ) {
+        if (
+          generation &&
+          row?.generation === generation &&
+          row.tenant === tenant &&
+          row.status === "active"
+        )
+          return { tenant, shop, generation };
+        throw new ShopifyError("inactive");
+      }
+      if (!pending.credentials || !pending.expires || !pending.refreshExpires)
+        throw new ShopifyError("grant_recovery");
+
+      const job = { tenant, shop, generation: pending.generation };
+      if (pending.expires <= new Date()) {
+        if (pending.refreshExpires <= new Date())
+          throw new ShopifyError("revoked");
+        const box = credentials(job);
+        const { tokens, ...expiry } = await transport(config, shop).token({
+          grant_type: "refresh_token",
+          refresh_token: box.open(pending.credentials).refresh,
+        });
+        await tx
+          .update(pendingGrants)
+          .set({ ...expiry, credentials: box.seal(tokens) })
+          .where(pendingWhere(shop));
+      }
+      return job;
+    });
+
+    const active = await locked(shop, async (tx, row) => {
+      await checkFence(tx, shop);
+      const [pending] = await tx
+        .select()
+        .from(pendingGrants)
+        .where(pendingWhere(shop));
+      if (!pending || pending.generation !== job.generation) {
+        if (
+          row?.generation === job.generation &&
+          row.tenant === tenant &&
+          row.status === "active"
+        )
+          return job;
+        throw new ShopifyError("inactive");
+      }
+      if (!pending.credentials || !pending.expires || !pending.refreshExpires)
+        throw new ShopifyError("grant_recovery");
+
+      const { shop: store, currentAppInstallation: install } = await transport(
+        config,
+        shop,
+      ).query<Identity>(
+        credentials(job).open(pending.credentials).access,
+        identity,
+      );
+      if (
+        store?.myshopifyDomain !== shop ||
+        !/^gid:\/\/shopify\/Shop\/\d+$/.test(store.id) ||
+        !/^gid:\/\/shopify\/AppInstallation\/\d+$/.test(install?.id) ||
+        (row && (row.shopId !== store.id || row.tenant !== tenant))
+      )
+        throw new ShopifyError("invalid");
+      await checkFence(tx, shop);
+      const installedAt = pending.startedAt;
+      const data: Installation = {
+        ...job,
+        app,
+        installedAt,
+        scopesAt: installedAt,
+        expires: pending.expires,
+        refreshExpires: pending.refreshExpires,
+        status: "active",
+        shopId: store.id,
+        installationId: install.id,
+        scopes: install.accessScopes.map((s) => s.handle),
+        credentials: pending.credentials,
+      };
+      if (row && row.status !== "uninstalled") {
+        await tx
+          .insert(retirements)
+          .values({
+            app,
+            shop,
+            shopId: row.shopId,
+            tenant,
+            generation: row.generation,
+            cutoff: installedAt,
+          })
+          .onConflictDoNothing();
+      }
+      await tx
+        .insert(table)
+        .values(data)
+        .onConflictDoUpdate({ target: [table.app, table.shop], set: data });
+      await tx.delete(pendingGrants).where(pendingWhere(shop));
+      return job;
+    });
+    await checkFence(db, shop);
+    return active;
+  }
+
   async function bind(
     { tenant, shop }: Target,
     grant: Record<string, string>,
   ): Promise<Job> {
     if (!tenant) throw new ShopifyError("invalid");
-    return locked(shop, async (tx, row) => {
-      if (row && row.tenant !== tenant) throw new ShopifyError("inactive");
-      const api = transport(config, shop);
-      const installedAt = new Date();
-      const { tokens, ...expiry } = await api.token(grant);
-      const { shop: store, currentAppInstallation: install } =
-        await api.query<Identity>(tokens.access, identity);
+    const generation = randomUUID();
+    const attempt = await locked(shop, async (tx, row) => {
+      await checkFence(tx, shop);
+      const [pending] = await tx
+        .select()
+        .from(pendingGrants)
+        .where(pendingWhere(shop));
       if (
-        store.myshopifyDomain !== shop ||
-        !/^gid:\/\/shopify\/Shop\/\d+$/.test(store.id) ||
-        !install.id ||
-        (row && row.shopId !== store.id)
+        (row && row.tenant !== tenant) ||
+        (pending && pending.tenant !== tenant)
       )
-        throw new ShopifyError("invalid");
-      const job = { tenant, shop, generation: randomUUID() };
-      const data: Installation = {
-        ...job,
+        throw new ShopifyError("inactive");
+      if (pending?.credentials)
+        return { generation: pending.generation, exchange: false };
+
+      // Commit this fence before exchange. Shopify may supersede the old grant
+      // even if the response or the subsequent database commit is lost.
+      const reservation = {
         app,
-        ...expiry,
-        installedAt,
-        scopesAt: installedAt,
-        status: "active",
-        shopId: store.id,
-        installationId: install.id,
-        scopes: install.accessScopes.map((s) => s.handle),
-        credentials: credentials(job).seal(tokens),
+        tenant,
+        shop,
+        generation,
+        startedAt: new Date(),
+        credentials: null,
       };
       await tx
-        .insert(table)
-        .values(data)
-        .onConflictDoUpdate({ target: [table.app, table.shop], set: data });
-      return job;
+        .insert(pendingGrants)
+        .values(reservation)
+        .onConflictDoUpdate({
+          target: [pendingGrants.app, pendingGrants.shop],
+          set: reservation,
+        });
+      if (row?.status === "active")
+        await tx
+          .update(table)
+          .set({ status: "reauthorize", credentials: null })
+          .where(where(shop));
+      return { generation, exchange: true };
     });
+    if (attempt.exchange) {
+      let issued = false;
+      try {
+        await locked(shop, async (tx) => {
+          await checkFence(tx, shop);
+          const [pending] = await tx
+            .select()
+            .from(pendingGrants)
+            .where(pendingWhere(shop));
+          if (pending?.generation !== generation)
+            throw new ShopifyError("inactive");
+          const { tokens, ...expiry } = await transport(config, shop).token(
+            grant,
+          );
+          issued = true;
+          await tx
+            .update(pendingGrants)
+            .set({
+              ...expiry,
+              credentials: credentials({ tenant, shop, generation }).seal(
+                tokens,
+              ),
+            })
+            .where(pendingWhere(shop));
+        });
+      } catch (error) {
+        if (issued) throw new ShopifyError("grant_recovery");
+        throw error;
+      }
+    }
+    return resumeBind({ tenant, shop }, attempt.generation);
+  }
+
+  async function checkActive({ shop, tenant, generation }: Job) {
+    const [row] = await db
+      .select({ generation: table.generation })
+      .from(table)
+      .where(
+        and(
+          where(shop),
+          eq(table.tenant, tenant),
+          eq(table.generation, generation),
+          eq(table.status, "active"),
+          notExists(openFence(db, app, shop)),
+        ),
+      );
+    if (!row) throw new ShopifyError("inactive");
   }
 
   async function access(job: Job) {
     const { shop, tenant, generation } = job;
+    await checkFence(db, shop);
     const token = await locked(shop, async (tx, row) => {
+      await checkFence(tx, shop);
       if (
         !row ||
         row.tenant !== tenant ||
@@ -154,7 +337,11 @@ export function createShopify(
         return null; // commit before notifying the caller
       }
     });
-    if (!token) throw new ShopifyError("revoked");
+    if (!token) {
+      await checkFence(db, shop);
+      throw new ShopifyError("revoked");
+    }
+    await checkActive(job);
     return token;
   }
 
@@ -177,6 +364,22 @@ export function createShopify(
 
   return {
     verifySession,
+    resumeBind: (target: Target) => resumeBind(target),
+    async discardPendingGrant({ tenant, shop, generation }: Job) {
+      return locked(shop, async (tx) => {
+        const removed = await tx
+          .delete(pendingGrants)
+          .where(
+            and(
+              pendingWhere(shop),
+              eq(pendingGrants.tenant, tenant),
+              eq(pendingGrants.generation, generation),
+            ),
+          )
+          .returning({ generation: pendingGrants.generation });
+        return removed.length === 1;
+      });
+    },
     async embedded({ tenant, shop }: Target, jwt: string) {
       await verifySession(shop, jwt);
       return bind(
@@ -218,7 +421,13 @@ export function createShopify(
           await access(ref);
         },
         async query<T>(query: string, variables?: Record<string, unknown>) {
-          return api.query<T>(await access(ref), query, variables);
+          const result = await api.query<T>(
+            await access(ref),
+            query,
+            variables,
+          );
+          await checkActive(ref);
+          return result;
         },
         async missing(required: string[]) {
           const result = await this.query<Identity>(identity);
@@ -229,13 +438,8 @@ export function createShopify(
         },
       };
     },
-    webhook(request: Request, handlers: Handlers) {
-      return receive(
-        request,
-        secret,
-        (shop, fn) => locked(shop, (tx, row) => fn(tx, app, where(shop)!, row)),
-        handlers,
-      );
-    },
+    webhook: inbox.receive,
+    pendingWebhooks: inbox.pending,
+    processWebhook: inbox.process,
   };
 }

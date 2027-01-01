@@ -23,7 +23,7 @@ Re-export the tables in the file your Drizzle config reads, for example `db/sche
 export * from "@context-kit/shopify/schema/postgres";
 ```
 
-Point Drizzle at your development Postgres database. Run `bunx drizzle-kit generate`, review the two new tables and constraints, commit the migration in your app and run `bunx drizzle-kit migrate`. Use an interactive transaction driver such as postgres-js at READ COMMITTED. HTTP-only query drivers won't hold the transaction lock across a refresh.
+Point Drizzle at your development Postgres database. Run `bunx drizzle-kit generate`, review the new tables and constraints, commit the migration in your app and run `bunx drizzle-kit migrate`. Use an interactive transaction driver such as postgres-js at READ COMMITTED. HTTP-only query drivers won't hold the transaction lock across a refresh.
 
 ## Configure a development app
 
@@ -119,7 +119,11 @@ export async function POST(req: Request) {
 }
 ```
 
-Use `await shopify().verifySession(expectedShop, token)` for ordinary UI requests. It returns the shop and Shopify user ID without rotating credentials. Each successful bind checks the returned shop and installation via GraphQL and issues a new generation. Bind only on connection or reauthorization. One client ID and shop belong to one tenant until redaction. Domain changes and transfers require deliberate host reconciliation.
+Use `await shopify().verifySession(expectedShop, token)` for ordinary UI requests. It returns the shop and Shopify user ID without rotating credentials. Each successful bind checks the returned shop and installation via GraphQL and issues a new generation. Bind only on connection or reauthorization. One client ID and shop stay bound to one tenant. Domain changes, transfers and eventual removal of tenant mappings require deliberate host reconciliation.
+
+The package reserves a pending grant before exchange and disables the previous worker grant. After a successful exchange it commits the replacement encrypted in `shopify_pending_grants` before probing Admin identity. A failed probe leaves that grant available for verification by a separate process. Call `await shopify().resumeBind(authorizedTarget)` from a server-only retry path that rechecks tenant and shop linking authorization. Keep the connection intent independently of the one-time OAuth state, and schedule jobs only after activation. If the pending access token expires, resume can refresh it and commit the rotation before verifying. To abandon an unrecoverable pending grant, read its exact generation under authorized operations, call `discardPendingGrant({ ...authorizedTarget, generation })`, then start fresh authorization.
+
+An exchange and a Postgres commit cannot be atomic. If the response is lost or writing the grant fails after issuance, the durable reservation still blocks the old grant. Check whether `resumeBind` can recover a committed grant. If the reservation is empty (`grant_recovery`), obtain a fresh embedded ID token or start a new standalone OAuth attempt with new state and code. Keep alerting on stalled and unverified grants. A confirmed identity mismatch requires an operator to correct the connection intent before discarding the exact pending grant and reconnecting.
 
 ## Read from a worker
 
@@ -156,7 +160,8 @@ Every call reloads the active generation. Schedule `admin.ensureFresh()` for idl
 | --- | --- |
 | temporary | Back off with jitter on timeout, throttling or server failure. Retry safe reads. Reconcile uncertain writes first. |
 | revoked | Refresh expired or Shopify returned invalid_grant. Credentials cleared, prompt for reauthorization. |
-| inactive | Drop stale, disconnected or mismatched work. |
+| inactive | Stop stale, disconnected or mismatched work. Wait for server reconciliation before scheduling fresh work for a fenced generation. |
+| grant_recovery | Inspect the pending bind and follow the recovery procedure above. |
 | denied | Check network policy, grant, protected data approval and token validity. A single [HTTP refusal](https://shopify.dev/docs/api/usage/response-codes) doesn't prove revocation. |
 | invalid, configuration, graphql | Check inputs, expiring token setup or operation errors before retrying. |
 
@@ -167,35 +172,50 @@ Pass the untouched Web Request to the server. Use a dedicated endpoint for the f
 ```ts
 // app/api/webhooks/shopify/route.ts
 import { shopify } from "@/lib/shopify";
-import { outbox } from "@/db/schema"; // host table with unique delivery ID per app
 export const runtime = "nodejs";
 
 export function POST(request: Request) {
-  return shopify().webhook(request, {
-    async uninstall({ id, job }, tx) {
-      await tx.insert(outbox).values({ id: id + "-stop", kind: "stopJobs", job });
-    },
-    async scopesChanged({ id, job, scopes }, tx) {
-      await tx.insert(outbox).values({ id, kind: "recheckOperations", job, scopes });
-    },
-    async dataRequest(event, tx) {
-      await tx.insert(outbox).values({ id: event.id, kind: "exportCustomer", event });
-    },
-    async redactCustomer(event, tx) {
-      await tx.insert(outbox).values({ id: event.id, kind: "deleteCustomer", event });
-    },
-    async redactShop(event, tx) {
-      await tx.insert(outbox).values({ id: event.id, kind: "deleteShop", event });
-    },
-  });
+  return shopify().webhook(request);
 }
 ```
 
-Supply your own outbox schema and handlers. Minimize, encrypt and expire queued personal data. Route unknown or previously deleted shops (`job === null`) to your retention records by signed shop ID. Do not infer a tenant from a header. Use the supplied transaction for durable work. Throw on failure to roll back the receipt and let Shopify retry. Never call the Shopify client inside the callback while it holds the shop lock. Acknowledge quickly, then deliver external effects idempotently by app and delivery ID. Prune old receipt IDs after the retry and operational replay window.
+Run a separate durable inbox consumer with the same registration and encryption key. Poll `pendingWebhooks()` and call `processWebhook(id, handlers, reconcile)` for each receipt. The receipt ID is package-generated and stable across retries. Cursor through larger backlogs using `pendingWebhooks(100, lastReceipt)`, then start another sweep from the beginning. Isolate per-receipt failures and back off on repeated errors. Webhook ingress commits the encrypted receipt and returns HTTP 200 independently of token locks and handler execution. A lifecycle receipt immediately fences that app and shop while reconciliation is pending. Provision an ingress database pool that token work cannot exhaust.
 
-Uninstall clears both tokens and stops new API calls. Cancel scheduled jobs, fence in-flight writes by generation, and invalidate caches. Reinstall requires fresh authorization and newly queued work. Old generations stay inactive. Scope updates are ordered by payload timestamp and installation ID. Recheck grants before resuming affected operations. Reconcile failed deliveries and clock skew with your own monitoring.
+```ts
+import type { Handlers } from "@context-kit/shopify";
+// Host-owned transactional outbox with unique IDs.
+const handlers: Handlers = {
+  async uninstall({ id, job }, tx) {
+    await tx.insert(outbox).values({ id: id + "-stop", kind: "stopJobs", job });
+  },
+  async scopesChanged({ id, job, scopes }, tx) {
+    await tx.insert(outbox).values({ id, kind: "recheckOperations", job, scopes });
+  },
+  async dataRequest(event, tx) {
+    await tx.insert(outbox).values({ id: event.id, kind: "exportCustomer", event });
+  },
+  async redactCustomer(event, tx) {
+    await tx.insert(outbox).values({ id: event.id, kind: "deleteCustomer", event });
+  },
+  async redactShop({ id, boundary }, tx) {
+    await tx.insert(outbox).values({ id, kind: "deleteShopGeneration", boundary });
+  },
+};
 
-The host must complete [privacy requests](https://shopify.dev/docs/apps/build/compliance/privacy-law-compliance), including exports to the merchant and deletion across mirrors, queues, processors and backups. Meet the 30-day request deadline and the merchant-data deadline measured from uninstall, subject to legal retention obligations. Shopify normally sends shop redaction 48 hours after uninstall. The handler can also remove an installation if uninstall delivery was missed. Track deletion independently of webhook delivery.
+for (const { id } of await shopify().pendingWebhooks()) {
+  await shopify().processWebhook(id, handlers, reconcile);
+}
+```
+
+The host supplies `reconcile` for `app/uninstalled` and `shop/redact`. Classic HMAC signs the body. An unsigned delivery ID, topic or trigger time cannot establish which installation ended. Keep matching shop identifiers and body fingerprints across generations. The resolver receives previous decisions for identical signed content, the current generation, any pending grant reference and historical retirement boundaries. A prior fingerprint is evidence of repetition, and genuine events in different cycles can have the same body.
+
+Implement the resolver against an independent installation history. For example, correlate the signed shop ID and registered app with verified [Partner API uninstall events](https://shopify.dev/docs/api/partner/latest/enums/AppEventTypes) and the host's recorded generation intervals. Return `{ outcome: "retire", generation, cutoff }` for a confirmed end of the current generation, using the independently verified end time. A confirmed missed uninstall can use that decision on `shop/redact` and queue deletion in the same transaction. For a previously retired generation, return `{ outcome: "redact", generation }` only after confirming that generation is due for deletion. When an event could describe either of two uninstall cycles, reconcile retention separately against authoritative history and deadlines, and defer ambiguous receipts until their disposition is established. Return `ignore` when evidence establishes no action is needed and `defer` when evidence is incomplete. A transient Admin error, an expired access token or an unsigned header alone cannot justify a destructive decision. The package has no Partner API credentials and cannot infer freshness from identical classic bodies. Alert on unresolved receipts and provide an operator reconciliation path.
+
+Handlers run in a database transaction. Throw on failure to leave the receipt pending and roll back the host outbox write. Keep these handlers short and move remote effects to the outbox consumer. Stop jobs by generation, fence your own in-flight writes, and invalidate caches. Requests already sent to Shopify may still execute. New package calls and results from a refresh that crosses a pending uninstall are fenced. Scope updates use the signed shop GID and payload timestamp as cache hints. Confirm actual grants with `missing` and a real operation probe.
+
+Stamp host data with its app, tenant, shop, generation and creation time when writing it. The deletion worker must use the durable boundary from the job on **every** deletion, for example `WHERE app = :app AND tenant = :tenant AND shop = :shop AND generation = :generation AND created_at <= :cutoff`. Use the signed shop ID to check the host mapping. Never resolve a queued job to the currently installed generation. Apply the same boundary to mirrors, queued copies and external systems. Keep worker effects idempotent. Retirements retain the cutoff across reinstalls, and the package queues each retirement at most once. For historical data without generation attribution or for unknown shops, reconcile against host retention records before deleting. A generation superseded by reauthorization can have its own boundary and must be included in host retention accounting.
+
+The host completes [privacy requests](https://shopify.dev/docs/apps/build/compliance/privacy-law-compliance) and owns their deadlines, including deletion across mirrors, queues, processors and backups. Track deletion independently of webhook delivery. Encrypt and expire customer data in the outbox. The inbox clears its encrypted body after successful processing and retains the minimal receipt, fingerprint and decision for reconciliation. Set a retention policy for that metadata and the tombstones based on applicable obligations and the replay history needed by the resolver.
 
 ## ListOnce adoption and rollback
 
@@ -215,7 +235,15 @@ await recordConnectionAndSchedule(attempt.shop.id, job);
 
 3. Feature flag per shop. Keep existing `accessTokenEnc`, `refreshTokenEnc`, expiry timestamps, scopes, leases and workers untouched on the legacy path. Opt in new installs first. For existing stores pause legacy refresh and drain workers before an explicit reconnect. Leave untouched stores on the existing client. Never copy ciphertext, redeem a code twice or run two refresh owners. Reconcile job references from the installation table if enqueueing fails after bind.
 4. Replace token acquisition in [core/shopify/client.ts](https://github.com/queso/listonce/blob/main/core/shopify/client.ts) with `app.client(job).query(document, variables)`. Keep operation definitions, parsing, bulk polling, throttling and business jobs in ListOnce. Use `ensureFresh` in place of `keepShopifyTokensAlive` for migrated shops. Route lifecycle and privacy through the package, leaving catalog and order topics in the existing handler. Retain the product's connection checks and post-connect scheduling.
-5. Roll back by disabling new binds and routing untouched shops directly to legacy code. Keep the package refresh and webhook adapter serving already moved shops behind the old UI until a controlled reverse reconnect. If reverting credential ownership, stop the package worker first and reauthorize through the old flow. Rotated legacy refresh tokens may no longer work. Do not restore stale secrets, drop tables or replay old generations.
+5. Ship the rollback adapter before migrating any store. Use a durable per-shop refresh owner in the host database. Consult it in **every** refresh-capable worker, scheduler and request path, including the previous UI build. Drain and disable each legacy owner before exchanging its replacement and switching the mapping to the package. Use a paused owner during cutover, and recheck it after acquiring any legacy lease to stop previously queued workers. Keep the same app registration for existing stores.
+
+### ListOnce rollback runbook
+
+1. Disable new package binds and finish or reconcile any cutover already in progress. Keep lifecycle inbox processing, the outbox consumer, the encryption key and the database migrations deployed.
+2. Restore the old UI with the ownership-aware adapter. Leave each untouched store on its current legacy credential and lease. Continue routing each migrated store through its existing package job for reads, refresh and lifecycle handling. Keep queued jobs generation-bound and reject any legacy refresh for a package-owned store.
+3. Confirm a read and refresh on both sides, and confirm the old refresh entry point refuses migrated shops. Only then resume the normal schedule. This rollback preserves installed shops and their current grants with the adapter still running. Test this mixed-owner build before rollout.
+
+A full rollback that removes the adapter or returns credential ownership to the original legacy worker requires a separately authorized reconnect. Pause the shop, drain the package worker, obtain a fresh grant through the legacy flow and switch the durable owner before resuming jobs. Keep a plan for the package's existing privacy obligations. Restoring an old database or legacy ciphertext cannot recover a superseded refresh token. The repository exercises the routing contract with fixtures. Deploying and verifying it in ListOnce remains consumer work.
 
 ## Optional paid apps
 
@@ -225,7 +253,7 @@ A future adapter would accept the verified installation and a server-only Partne
 
 ## Verification and public distribution
 
-From the repo root run `bun --filter @context-kit/shopify test` for PGlite. After building, run `SHOPIFY_TEST_DATABASE_URL=... bun run consumer-check:shopify` against disposable Postgres. This installs the tarball, generates a migration, exercises the schema in a random test namespace, runs workers against simulated Shopify HTTP and builds a Next.js route. Run `bun run pack-check` after the workspace build.
+From the repo root run `bun --filter @context-kit/shopify test` for PGlite. After building, run `SHOPIFY_TEST_DATABASE_URL=... bun run consumer-check:shopify` against disposable Postgres. This installs the tarball, generates and applies that exact CLI migration using the Drizzle migrator in a random Postgres schema, runs workers against simulated Shopify HTTP and builds a Next.js route. Run `bun run pack-check` after the workspace build.
 
 Still required on a real development store before rollout:
 

@@ -17,7 +17,8 @@ export class ShopifyError extends Error {
       | "revoked"
       | "denied"
       | "graphql"
-      | "configuration",
+      | "configuration"
+      | "grant_recovery",
     public readonly errors: {
       message: string;
       path?: unknown;
@@ -37,9 +38,9 @@ export function validate(shop: string) {
 }
 
 type Tokens = { access: string; refresh: string };
-export function vault(key: Uint8Array, binding: string) {
+export function vault<Value = Tokens>(key: Uint8Array, binding: string) {
   return {
-    seal(tokens: Tokens) {
+    seal(tokens: Value) {
       const iv = randomBytes(12);
       const cipher = createCipheriv("aes-256-gcm", key, iv);
       cipher.setAAD(Buffer.from(binding));
@@ -49,7 +50,7 @@ export function vault(key: Uint8Array, binding: string) {
       ]);
       return Buffer.concat([iv, cipher.getAuthTag(), body]).toString("base64");
     },
-    open(value: string): Tokens {
+    open(value: string): Value {
       const data = Buffer.from(value, "base64");
       const cipher = createDecipheriv("aes-256-gcm", key, data.subarray(0, 12));
       cipher.setAAD(Buffer.from(binding));
