@@ -1,0 +1,12 @@
+{
+  "compilerOptions": {
+    "target": "es5",
+    "lib": ["es5"],
+    "types": ["nakama-runtime"],
+    "strict": true,
+    "noImplicitReturns": true,
+    "skipLibCheck": true,
+    "outFile": "../../dist/test/nakama.js"
+  },
+  "files": ["../../dist/nakama/feature-flags.ts", "nakama-app.ts"]
+}
