@@ -21,7 +21,7 @@ const answer =
   });
 
 /** One Nakama server: a cache all VMs share, and the poller match. Each vm() is a VM of its pool. */
-function server(first: Answer) {
+function server(first: Answer, env: Record<string, string> = { FLAGS_URL: "http://relay", FLAGS_API_KEY: "k" }) {
   const cache = new Map<string, { value: unknown; until: number }>();
   let now = 0;
   const requests: { url: string; headers: Record<string, string>; timeout: number }[] = [];
@@ -35,7 +35,7 @@ function server(first: Answer) {
     info: (m: string) => (m.startsWith("feature flags: the match runs") ? starts : logs).push(m),
     warn: (m: string, ...a: string[]) => logs.push(m.replace("%s", a[0] ?? "")),
   };
-  const context = (id: string) => ({ env: { FLAGS_URL: "http://relay", FLAGS_API_KEY: "k" }, matchId: id });
+  const context = (id: string) => ({ env, matchId: id });
   const nk: any = {
     localcacheGet: (k: string, d?: unknown) => {
       const entry = cache.get(k);
@@ -176,6 +176,17 @@ test("the log says once that the match runs", () => {
   s.vm().flags.get(s.nk, "new-page");
   s.run(25);
   expect(s.starts).toEqual(["feature flags: the match runs, values from the relay"]);
+});
+
+test("without FLAGS_URL: defaults, no request, and the log says so", () => {
+  const s = server(answer(good), {});
+  const { flags } = s.vm();
+  expect(flags.get(s.nk, "mail-sender")).toBe("smtp");
+  s.run(25);
+  expect(flags.get(s.nk, "new-page")).toBe(false);
+  expect(s.requests).toEqual([]);
+  expect(s.starts).toEqual(["feature flags: the match runs, without FLAGS_URL, so defaults"]);
+  expect(s.logs).toEqual([]);
 });
 
 test("a poller that cannot start: defaults, no throw", () => {

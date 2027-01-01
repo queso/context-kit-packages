@@ -202,7 +202,8 @@ test("an optional flag that is missing from the file is not a problem, a wrong v
   await Bun.sleep(80);
   expect(problems).toEqual([]);
   relay.state.values.extra = "off";
-  await Bun.sleep(80);
+  await until(async () => problems.length > 0);
+  await Bun.sleep(60); // some more reads
   expect(problems).toHaveLength(1);
 });
 
