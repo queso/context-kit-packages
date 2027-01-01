@@ -18,7 +18,7 @@ export interface FlagOptions {
 }
 
 export interface Flags<T extends FlagList> {
-  /** Never rejects. `context` holds what the rules look at, for example `{ tenant }`. */
+  /** Never rejects for a flag of the list. `context` holds what the rules look at, for example `{ tenant }`. */
   get<K extends keyof T & string>(flag: K, context?: Record<string, string>): Promise<FlagValue<T[K]>>;
   /**
    * A GET handler for the app's own browser code. It answers the flags marked `browser: true` as one
@@ -74,7 +74,7 @@ export function createFlags<const T extends FlagList>(list: T & CheckedList<T>, 
 /** Without a relay. OpenFeature is left out, because the app may have a provider of its own there. */
 function defaults<T extends FlagList>(list: T): Flags<T> {
   return withBrowserHandler(list, {
-    get: (flag) => Promise.resolve((list[flag] as FlagList[string]).default as FlagValue<T[typeof flag]>),
+    get: async (flag) => (list[flag] as FlagList[string]).default as FlagValue<T[typeof flag]>,
     close: () => Promise.resolve(),
   });
 }

@@ -54,7 +54,8 @@ function startPoller(nk: nkruntime.Nakama): void {
     nk.localcachePut(OWNER, "starting", OWNER_TTL_SEC);
     nk.matchCreate(MATCH_NAME);
   } catch (error) {
-    // Defaults and last good values stay in use. The next try is in OWNER_TTL_SEC.
+    // Defaults and last good values stay in use. The next try is in OWNER_TTL_SEC. There is no logger
+    // here, so a match that starts says so (init), and the README says what it means without that line.
   }
 }
 
@@ -117,6 +118,8 @@ function etagOf(response: nkruntime.HttpResponse): string {
 }
 
 export function init(ctx: nkruntime.Context, logger: nkruntime.Logger, nk: nkruntime.Nakama) {
+  const source = ctx.env["FLAGS_URL"] ? "values from the relay" : "without FLAGS_URL, so defaults";
+  logger.info("feature flags: the match runs, " + source);
   refresh(ctx, logger, nk, COLD_START_MS);
   return { state: {}, tickRate: 1, label: MATCH_NAME };
 }

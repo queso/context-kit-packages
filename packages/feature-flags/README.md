@@ -126,6 +126,8 @@ function rpcSend(ctx: nkruntime.Context, logger: nkruntime.Logger, nk: nkruntime
 
 Both lines are needed: `createFlags` at the top level of the script, and `registerMatch` with the name `feature_flags`. Nakama's requests block the script that makes them, so one empty match of the package's own reads the values every 10 seconds, and every other read is a lookup in `nk.localcache`.
 
+The first `get` after a server start writes `feature flags: the match runs` to the server's log. Without that line the match is not registered, and every flag keeps its default.
+
 The address and key are runtime variables of the server:
 
 ```yaml

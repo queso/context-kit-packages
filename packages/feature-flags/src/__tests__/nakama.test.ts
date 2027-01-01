@@ -25,12 +25,13 @@ function server(first: Answer) {
   const cache = new Map<string, unknown>();
   const requests: { url: string; headers: Record<string, string>; timeout: number }[] = [];
   const logs: string[] = [];
+  const starts: string[] = [];
   const pollers: { id: string; tick: number; ended: boolean }[] = [];
   const state = { answer: first };
   const make = () => vm.runInContext(`${script};({ flags, mapFlags, featureFlagsMatch })`, vm.createContext({})) as any;
   const main = make();
   const logger = {
-    info: (m: string) => logs.push(m),
+    info: (m: string) => (m.startsWith("feature flags: the match runs") ? starts : logs).push(m),
     warn: (m: string, ...a: string[]) => logs.push(m.replace("%s", a[0] ?? "")),
   };
   const context = (id: string) => ({ env: { FLAGS_URL: "http://relay", FLAGS_API_KEY: "k" }, matchId: id });
@@ -58,7 +59,7 @@ function server(first: Answer) {
       for (const p of pollers.filter((p) => !p.ended))
         p.ended = main.featureFlagsMatch.matchLoop(context(p.id), logger, nk, {}, p.tick++, {}) === null;
   };
-  return { state, cache, requests, logs, pollers, run, nk, vm: make };
+  return { state, cache, requests, logs, starts, pollers, run, nk, vm: make };
 }
 const good = { "mail-sender": "api", "new-page": true, "map-dunes": false };
 
@@ -143,6 +144,13 @@ test("two pollers started at the same moment: one ends", () => {
   s.nk.matchCreate("feature_flags");
   s.run(3);
   expect(s.pollers.filter((p) => !p.ended)).toHaveLength(1);
+});
+
+test("the log says once that the match runs", () => {
+  const s = server(answer(good));
+  s.vm().flags.get(s.nk, "new-page");
+  s.run(25);
+  expect(s.starts).toEqual(["feature flags: the match runs, values from the relay"]);
 });
 
 test("a poller that cannot start: defaults, no throw", () => {
