@@ -49,7 +49,7 @@ jobs:
         run: bun install --frozen-lockfile
 
       # Build first: auth-ui's typecheck resolves @context-kit/auth types from packages/auth/dist.
-      # The root build script builds auth-ui last for the same reason. The other three do not
+      # The root build script builds auth-ui last for the same reason. The other four do not
       # depend on each other and build at the same time.
       - name: Build
         run: bun run build
@@ -215,6 +215,11 @@ jobs:
           # Same reason as above: a missing DATABASE_URL must fail the job, not
           # skip the Postgres round-trip.
           REQUIRE_POSTGRES: "1"
+
+      - name: Install Shopify tarball, build App Router and test workers against Postgres
+        run: bun --filter @context-kit/shopify build && bun run consumer-check:shopify
+        env:
+          SHOPIFY_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
 
       - name: Test billing against Postgres
         run: bun --filter @context-kit/billing test

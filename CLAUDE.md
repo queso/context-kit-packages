@@ -21,6 +21,10 @@ bun --filter @context-kit/billing build       # build the billing package
 bun --filter @context-kit/billing test        # run billing tests (offline; see its README for stripe-mock, Postgres and live Stripe)
 bun --filter @context-kit/feature-flags build # build the feature-flags package, including the Nakama file
 bun --filter @context-kit/feature-flags test  # run feature-flags tests (offline)
+bun --filter @context-kit/shopify build       # build the Shopify package
+bun --filter @context-kit/shopify test        # offline fixtures with PGlite or SHOPIFY_TEST_DATABASE_URL
+bun --filter @context-kit/shopify typecheck   # type-check the Shopify package
+bun run consumer-check:shopify                # after build, needs Node and disposable SHOPIFY_TEST_DATABASE_URL for migration, tests and Next.js build
 bun run pack-check                            # after build: pack each package, install it into an empty project, import every export, typecheck with TypeScript 7
 bun run consumer-check                        # after build, needs DATABASE_URL (Postgres) and Chrome: install auth and auth-ui into a fresh context-kit clone and sign in
 bun run consumer-check:billing                # after build, needs DATABASE_URL (Postgres) and Node: install billing into e2e/billing-app, migrate, build and call it
@@ -46,6 +50,7 @@ Releases are tarballs attached to GitHub releases, cut by pushing a `<package>-v
 | `@context-kit/error-tracker` | `packages/error-tracker` | 0.2.0 — Browser and server error tracking with a self-hosted ingestion and query API, source map resolution and a CLI, stored in the app's own database via Drizzle |
 | `@context-kit/billing` | `packages/billing` | 0.1.0 — Stripe subscriptions, plan changes, Customer Portal, metered overage, webhooks and plan gating on Postgres via Drizzle |
 | `@context-kit/feature-flags` | `packages/feature-flags` | 0.1.0 — Typed feature flags over OpenFeature and OFREP for Next.js, Hono and Nakama servers |
+| `@context-kit/shopify` | `packages/shopify` | 0.1.0 pending — Shopify installations, worker GraphQL access and webhooks on Postgres via Drizzle |
 
 ## A(i)-Team Integration
 

@@ -10,7 +10,7 @@ Nothing is published to npm. The workflow is `.github/workflows/release.yml`, an
 
 ## Cutting a release
 
-`<package>` below is the directory name under `packages/` (`auth`, `auth-ui`, `billing`, `error-tracker`, `feature-flags`), and `<version>` is the new version.
+`<package>` below is the directory name under `packages/` (`auth`, `auth-ui`, `billing`, `error-tracker`, `feature-flags`, `shopify`), and `<version>` is the new version.
 
 1. On a branch, set `version` in `packages/<package>/package.json` to `<version>`.
 2. In `packages/<package>/CHANGELOG.md`, rename `## [Unreleased]` to `## [<version>] - <YYYY-MM-DD>`, or add that section. The workflow uses the section's text as the release notes and fails if the section is missing or empty.
