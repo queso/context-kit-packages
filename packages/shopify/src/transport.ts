@@ -158,7 +158,7 @@ export function transport(config: Config, shop: string) {
         throw new ShopifyError(
           codes.includes("ACCESS_DENIED")
             ? "denied"
-            : codes.includes("THROTTLED")
+            : codes.includes("THROTTLED") || codes.includes("INTERNAL_SERVER_ERROR")
               ? "temporary"
               : "graphql",
           result.errors,

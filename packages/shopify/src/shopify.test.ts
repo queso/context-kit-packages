@@ -76,6 +76,7 @@ function fixture(name: string, key = randomBytes(32)) {
   const id = Math.floor(Math.random() * 100000000);
   const shopId = "gid://shopify/Shop/" + id;
   const installationId = "gid://shopify/AppInstallation/" + id;
+  let tokenVersion = 0;
   const state = {
     refreshes: 0,
     failure: 0,
@@ -99,7 +100,7 @@ function fixture(name: string, key = randomBytes(32)) {
       const body = JSON.parse(String(init.body));
       if (input.endsWith("/oauth/access_token")) {
         if (body.grant_type === "refresh_token") {
-          expect(body.refresh_token).toBe("refresh-" + name);
+          expect(body.refresh_token).toBe(`refresh-${name}-${tokenVersion}`);
           state.refreshes++;
           await state.beforeRefresh?.();
           await Bun.sleep(15);
@@ -113,9 +114,10 @@ function fixture(name: string, key = randomBytes(32)) {
           expect(body.code || body.subject_token).toBeTruthy();
           state.grantsIssued++;
         }
+        tokenVersion++;
         return Response.json({
-          access_token: "access-" + name,
-          refresh_token: "refresh-" + name,
+          access_token: `access-${name}-${tokenVersion}`,
+          refresh_token: `refresh-${name}-${tokenVersion}`,
           expires_in: body.refresh_token ? 3600 : 10,
           refresh_token_expires_in: 86400,
           scope: "read_orders",
@@ -124,7 +126,7 @@ function fixture(name: string, key = randomBytes(32)) {
       if (state.identityTimeout)
         throw new DOMException("timeout", "TimeoutError");
       expect(new Headers(init.headers).get("X-Shopify-Access-Token")).toBe(
-        "access-" + name,
+        `access-${name}-${tokenVersion}`,
       );
       if (body.query.includes("orders"))
         return Response.json({
@@ -297,6 +299,29 @@ test("fresh worker queries skip transactions and respect pending lifecycle recei
   await drain(f, retire(job.generation));
 });
 
+test("workers use the replacement access and refresh tokens across rotations", async () => {
+  const f = fixture("rotation");
+  const job = await f.install();
+  const sent: string[] = [];
+  const worker = () => createShopify({
+    ...f.config,
+    fetch: async (url, init) => {
+      sent.push(JSON.parse(String(init.body)).refresh_token ??
+        new Headers(init.headers).get("X-Shopify-Access-Token"));
+      return f.config.fetch(url, init);
+    },
+  }).client(job);
+  await worker().query("{shop{id}}");
+  await db.update(schema.installations)
+    .set({ expires: new Date(0) })
+    .where(eq(schema.installations.shop, job.shop));
+  await worker().query("{shop{id}}");
+  expect(sent).toEqual([
+    "refresh-rotation-1", "access-rotation-2",
+    "refresh-rotation-2", "access-rotation-3",
+  ]);
+});
+
 test("two tenants, encrypted tokens, workers serialize refresh and check live grants", async () => {
   const a = fixture("alpha"),
     b = fixture("beta");
@@ -380,6 +405,28 @@ test("GraphQL preserves HTTP errors and separates malformed successes from retri
   await expect(
     interrupted.client(job).query("{shop{id}}"),
   ).rejects.toMatchObject({ code: "temporary" });
+});
+
+test("GraphQL server errors are temporary unless access is denied", async () => {
+  const f = fixture("graphql-errors");
+  const job = await f.install();
+  await f.app.client(job).ensureFresh();
+  for (const [codes, expected] of [
+    [["INTERNAL_SERVER_ERROR"], "temporary"],
+    [["THROTTLED"], "temporary"],
+    [["INTERNAL_SERVER_ERROR", "ACCESS_DENIED"], "denied"],
+    [["GRAPHQL_VALIDATION_FAILED"], "graphql"],
+  ] as const) {
+    const errors = codes.map((code) => ({ message: code, extensions: { code } }));
+    const app = createShopify({
+      ...f.config,
+      fetch: async () => Response.json({ errors }),
+    });
+    await expect(app.client(job).query("{shop{id}}")).rejects.toMatchObject({
+      code: expected,
+      errors,
+    });
+  }
 });
 
 test("temporary and network policy failures preserve the grant, invalid_grant commits reauthorization", async () => {
@@ -802,15 +849,18 @@ test("ListOnce UI rollback retains the single refresh owner and leaves untouched
     const next = await moved.install();
     owners.set(next.shop, next);
   };
+  let legacyToken = "refresh-listonce-untouched-0";
   const legacyRefresh = async (shop: string) => {
     if (owners.has(shop)) throw Error("Package owns this connection");
     const { config } = untouched;
-    return config.fetch(`https://${shop}/admin/oauth/access_token`, {
+    const response = await config.fetch(`https://${shop}/admin/oauth/access_token`, {
       body: JSON.stringify({
         grant_type: "refresh_token",
-        refresh_token: "refresh-listonce-untouched",
+        refresh_token: legacyToken,
       }),
     });
+    const grant = await response.json() as { refresh_token: string };
+    legacyToken = grant.refresh_token;
   };
   const run = async (shop: string) => {
     const owner = owners.get(shop);
