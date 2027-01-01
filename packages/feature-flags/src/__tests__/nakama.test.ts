@@ -22,7 +22,8 @@ const answer =
 
 /** One Nakama server: a cache all VMs share, and the poller match. Each vm() is a VM of its pool. */
 function server(first: Answer) {
-  const cache = new Map<string, unknown>();
+  const cache = new Map<string, { value: unknown; until: number }>();
+  let now = 0;
   const requests: { url: string; headers: Record<string, string>; timeout: number }[] = [];
   const logs: string[] = [];
   const starts: string[] = [];
@@ -36,10 +37,14 @@ function server(first: Answer) {
   };
   const context = (id: string) => ({ env: { FLAGS_URL: "http://relay", FLAGS_API_KEY: "k" }, matchId: id });
   const nk: any = {
-    localcacheGet: (k: string, d?: unknown) => (cache.has(k) ? cache.get(k) : d),
-    localcachePut: (k: string, v: unknown) => {
+    localcacheGet: (k: string, d?: unknown) => {
+      const entry = cache.get(k);
+      return entry !== undefined && now < entry.until ? entry.value : d;
+    },
+    // Without a time to live an entry stays, as in Nakama.
+    localcachePut: (k: string, v: unknown, ttlSec = 0) => {
       if (!["string", "number", "boolean"].includes(typeof v)) throw new TypeError("unsupported value type");
-      cache.set(k, v);
+      cache.set(k, { value: v, until: ttlSec > 0 ? now + ttlSec : Infinity });
     },
     httpRequest: (url: string, _m: string, headers: Record<string, string>, _b: string, timeout: number) => {
       requests.push({ url, headers, timeout });
@@ -55,7 +60,7 @@ function server(first: Answer) {
     },
   };
   const run = (seconds: number) => {
-    for (let s = 0; s < seconds; s++)
+    for (let s = 0; s < seconds; s++, now++)
       for (const p of pollers.filter((p) => !p.ended))
         p.ended = main.featureFlagsMatch.matchLoop(context(p.id), logger, nk, {}, p.tick++, {}) === null;
   };
@@ -144,6 +149,23 @@ test("two pollers started at the same moment: one ends", () => {
   s.nk.matchCreate("feature_flags");
   s.run(3);
   expect(s.pollers.filter((p) => !p.ended)).toHaveLength(1);
+});
+
+test("a poller that stops is replaced by the next get() after 30 s", () => {
+  const s = server(answer(good));
+  const { flags } = s.vm();
+  flags.get(s.nk, "new-page");
+  s.run(40); // longer than the 30 s: a poller that runs keeps its place
+  flags.get(s.nk, "new-page");
+  expect(s.pollers).toHaveLength(1);
+  s.pollers[0]!.ended = true;
+  s.state.answer = answer({ ...good, "new-page": false });
+  s.run(28);
+  expect(flags.get(s.nk, "new-page")).toBe(true);
+  expect(s.pollers).toHaveLength(1);
+  s.run(3);
+  expect(flags.get(s.nk, "new-page")).toBe(false);
+  expect(s.pollers).toHaveLength(2);
 });
 
 test("the log says once that the match runs", () => {

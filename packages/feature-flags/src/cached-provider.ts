@@ -49,7 +49,7 @@ export class CachedProvider implements Provider {
   private readonly reported = new Set<string>();
   private readonly timer: ReturnType<typeof setInterval>;
   private down = false;
-  /** A closed provider no longer reads values, so createFlags puts a new one in its place. */
+  /** A closed provider starts no more reads, so createFlags puts a new one in its place. */
   closed = false;
 
   constructor(
@@ -105,6 +105,7 @@ export class CachedProvider implements Provider {
 
   /** Reads every flag of the list for one context. Never rejects. One at a time for each context. */
   private refresh(snapshot: Snapshot): Promise<void> {
+    if (this.closed) return Promise.resolve();
     snapshot.refreshing ??= this.readValues(snapshot.context, snapshot.etag)
       .catch(() => undefined)
       .then((answer) => {

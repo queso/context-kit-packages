@@ -216,6 +216,18 @@ test("after close(), a new createFlags reads again", async () => {
   await until(async () => (await again.get("new-page")) === false);
 });
 
+test("after close(), the old flags keep their last values and ask nobody", async () => {
+  const { relay, flags } = setup({ refreshMs: 20 });
+  expect(await flags.get("new-page")).toBe(true);
+  await flags.close();
+  await Bun.sleep(40); // a read that was under way
+  const seen = relay.state.requests;
+  expect(await flags.get("new-page")).toBe(true);
+  expect(await flags.get("mail-sender", { tenant: "tenant-a" })).toBe("smtp"); // a new context: the default
+  await Bun.sleep(60);
+  expect(relay.state.requests).toBe(seen);
+});
+
 test("a caller's own targeting key does not make a context of its own", async () => {
   const { relay, flags } = setup();
   for (let i = 0; i < 20; i++) await flags.get("new-page", { targetingKey: `user-${i}` });
