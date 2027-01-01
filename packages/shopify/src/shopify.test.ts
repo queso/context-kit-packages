@@ -333,6 +333,55 @@ test("two tenants, encrypted tokens, workers serialize refresh and check live gr
     a.app.client(job).query("{orders(first:1){nodes{id}}}"),
   ).rejects.toMatchObject({ code: "denied" });
 });
+test("malformed successful OAuth responses require investigation", async () => {
+  const f = fixture("malformed-token");
+  for (const body of [null, "<html>", "null", "[]"]) {
+    const app = createShopify({
+      ...f.config,
+      fetch: async () => new Response(body),
+    });
+    await expect(
+      app.embedded(f.target, jwt(f.target.shop)),
+    ).rejects.toMatchObject({ code: "malformed" });
+  }
+  expect(await f.read()).toBeUndefined();
+});
+
+test("GraphQL preserves HTTP errors and separates malformed successes from retries", async () => {
+  const f = fixture("malformed-graphql");
+  const job = await f.install();
+  await f.app.client(job).ensureFresh();
+  for (const [status, code] of [
+    [503, "temporary"],
+    [429, "temporary"],
+    [400, "invalid"],
+    [403, "denied"],
+    [204, "malformed"],
+    [200, "malformed"],
+  ] as const) {
+    const app = createShopify({
+      ...f.config,
+      fetch: async () =>
+        new Response(status === 204 ? null : "not JSON", { status }),
+    });
+    await expect(app.client(job).query("{shop{id}}")).rejects.toMatchObject({
+      code,
+    });
+  }
+  const interrupted = createShopify({
+    ...f.config,
+    fetch: async () =>
+      new Response(new ReadableStream({
+        start(controller) {
+          controller.error(new DOMException("timeout", "TimeoutError"));
+        },
+      })),
+  });
+  await expect(
+    interrupted.client(job).query("{shop{id}}"),
+  ).rejects.toMatchObject({ code: "temporary" });
+});
+
 test("temporary and network policy failures preserve the grant, invalid_grant commits reauthorization", async () => {
   const f = fixture("refresh");
   const client = f.app.client(await f.install());
@@ -582,6 +631,31 @@ test("encrypted replacement survives an OAuth identity timeout and resumes witho
   expect(job.generation).toBe(pending.generation);
   expect(f.state.grantsIssued).toBe(2);
   await f.app.client(job).ensureFresh();
+});
+
+test("delayed bind ignores scope updates older than the verified grants", async () => {
+  const f = fixture("delayed-scopes");
+  f.state.identityTimeout = true;
+  await expect(f.install()).rejects.toMatchObject({ code: "temporary" });
+  const startedAt = new Date(Date.now() - 60000);
+  await db
+    .update(schema.pendingGrants)
+    .set({ startedAt })
+    .where(eq(schema.pendingGrants.shop, f.target.shop));
+  f.state.identityTimeout = false;
+  const resumedAt = Date.now();
+  await f.app.resumeBind(f.target);
+  await f.send("app/scopes_update", {
+    shop_id: f.shopId,
+    current: ["read_orders"],
+    updated_at: new Date(startedAt.getTime() + 30000).toISOString(),
+  });
+  await drain(f);
+  const row = await f.read();
+  expect(row.scopes).toEqual(f.state.grants);
+  expect(row.installedAt).toEqual(startedAt);
+  expect(row.scopesAt.getTime()).toBeGreaterThanOrEqual(resumedAt);
+  expect(f.seen).toEqual([]);
 });
 
 test("a failed write after a worker refresh signals grant recovery", async () => {
@@ -880,3 +954,60 @@ for (const scenario of [
     }
   });
 }
+
+test("defers a slightly future retirement until the same cutoff is due", async () => {
+  const { setSystemTime } = await import("bun:test");
+  const f = fixture("clock-skew");
+  const job = await f.install();
+  await f.send("app/uninstalled", { id: f.id, myshopify_domain: job.shop });
+  const now = Date.now();
+  const cutoff = new Date(now + 5_000);
+  const reconcile: Reconcile = async () => ({
+    outcome: "retire",
+    generation: job.generation,
+    cutoff,
+  });
+  try {
+    setSystemTime(now);
+    await drain(f, reconcile);
+    const [receipt] = await db
+      .select()
+      .from(schema.deliveries)
+      .where(eq(schema.deliveries.shop, job.shop));
+    expect(receipt.processedAt).toBeNull();
+    expect(receipt.decision).toBeNull();
+    expect(f.seen).toEqual([]);
+    await expect(f.app.client(job).ensureFresh()).rejects.toMatchObject({
+      code: "inactive",
+    });
+    setSystemTime(cutoff);
+    await drain(f, reconcile);
+    expect(f.seen).toEqual(["stop"]);
+    expect((await f.read()).status).toBe("uninstalled");
+  } finally {
+    setSystemTime();
+  }
+});
+
+test("discards the stale decision when a receipt changes during reconciliation", async () => {
+  const f = fixture("receipt-changed");
+  const job = await f.install();
+  await f.send("app/uninstalled", { id: f.id, myshopify_domain: job.shop });
+  const deliveries = schema.deliveries;
+  await drain(f, async ({ id }) => {
+    await db
+      .update(deliveries)
+      .set({ payload: "replacement" })
+      .where(eq(deliveries.id, id));
+    return { outcome: "retire", generation: job.generation, cutoff: new Date() };
+  });
+  const [receipt] = await db
+    .select()
+    .from(deliveries)
+    .where(eq(deliveries.shop, job.shop));
+  expect(receipt.payload).toBe("replacement");
+  expect(receipt.processedAt).toBeNull();
+  expect(receipt.decision).toBeNull();
+  expect(f.seen).toEqual([]);
+  expect((await f.read()).status).toBe("active");
+});

@@ -191,13 +191,14 @@ export function createShopify(
         (row && (row.shopId !== store.id || row.tenant !== tenant))
       )
         throw new ShopifyError("invalid");
+      const scopesAt = new Date();
       await checkFence(tx, shop);
       const installedAt = pending.startedAt;
       const data: Installation = {
         ...job,
         app,
         installedAt,
-        scopesAt: installedAt,
+        scopesAt,
         expires: pending.expires,
         refreshExpires: pending.refreshExpires,
         status: "active",

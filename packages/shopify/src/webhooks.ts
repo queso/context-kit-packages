@@ -33,6 +33,7 @@ export type Handlers = {
     tx: Transaction,
   ) => Promise<void>;
 };
+const maxClockSkewMs = 5_000;
 const lifecycle = ["app/uninstalled", "shop/redact"] as const;
 type LifecycleTopic = (typeof lifecycle)[number];
 export type Reconcile = (evidence: {
@@ -323,10 +324,11 @@ export function webhookInbox(
             .select()
             .from(pendingGrants)
             .where(pendingWhere(app, shop));
+          const now = Date.now();
           if (
             !(cutoff instanceof Date) ||
             !Number.isFinite(cutoff.getTime()) ||
-            cutoff > new Date() ||
+            cutoff.getTime() > now + maxClockSkewMs ||
             (row && row.shopId !== shopId) ||
             pending?.generation !== expectedPending
           )
@@ -337,6 +339,7 @@ export function webhookInbox(
           ) {
             if (cutoff < pending.startedAt)
               return quarantine("invalidDecision");
+            if (cutoff.getTime() > now) return;
             await tx.delete(pendingGrants).where(pendingWhere(app, shop));
             return complete("discardPending", generation);
           }
@@ -347,6 +350,7 @@ export function webhookInbox(
             cutoff < row.installedAt
           )
             return quarantine("invalidDecision");
+          if (cutoff.getTime() > now) return;
           [boundary] = await tx
             .insert(retirements)
             .values({ app, shopId, ...job, cutoff })

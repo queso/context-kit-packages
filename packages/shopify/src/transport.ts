@@ -14,6 +14,7 @@ export class ShopifyError extends Error {
       | "invalid"
       | "inactive"
       | "temporary"
+      | "malformed"
       | "revoked"
       | "denied"
       | "graphql"
@@ -87,7 +88,11 @@ export function transport(config: Config, shop: string) {
     } catch {
       throw new ShopifyError("temporary");
     }
-    const body = (await response.json().catch(() => null)) as any;
+    const body = (await response.json().catch((error) => {
+      if (response.ok && !(error instanceof SyntaxError))
+        throw new ShopifyError("temporary");
+      return null;
+    })) as any;
     if (response.status >= 500 || [408, 429].includes(response.status))
       throw new ShopifyError("temporary");
     if (!response.ok) {
@@ -98,7 +103,8 @@ export function transport(config: Config, shop: string) {
         throw new ShopifyError("revoked");
       throw new ShopifyError(response.status === 400 ? "invalid" : "denied");
     }
-    if (!body || typeof body !== "object") throw new ShopifyError("temporary");
+    if (!body || typeof body !== "object" || Array.isArray(body))
+      throw new ShopifyError("malformed");
     return body;
   }
   return {
