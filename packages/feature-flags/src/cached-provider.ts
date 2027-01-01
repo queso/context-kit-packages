@@ -9,13 +9,24 @@ export interface CachedProviderOptions {
   log: (message: string) => void;
 }
 
-/** Reads the raw value of every flag for one context. Rejects if the answer is not usable, and always settles. */
-export type ReadValues = (context: EvaluationContext) => Promise<Readonly<Record<string, unknown>>>;
+export interface Answer {
+  /** The raw value of every flag. */
+  values: Readonly<Record<string, unknown>>;
+  etag: string | undefined;
+}
+
+/**
+ * Reads every flag for one context, or says that nothing changed since the answer with this ETag.
+ * Rejects if the answer is not usable, and always settles.
+ */
+export type ReadValues = (context: EvaluationContext, etag: string | undefined) => Promise<Answer | "unchanged">;
 
 interface Snapshot {
   context: EvaluationContext;
   /** Last good values. A flag without one gets the default from the code. */
   values: Map<string, FlagValue>;
+  /** Of the last usable answer for this context. */
+  etag: string | undefined;
   refreshing: Promise<void> | undefined;
   /** The first read has ended, well or not. After that nobody waits for this context. */
   loaded: boolean;
@@ -78,7 +89,7 @@ export class CachedProvider implements Provider {
     const key = JSON.stringify(Object.entries(context).sort(([a], [b]) => (a < b ? -1 : 1)));
     let snapshot = this.snapshots.get(key);
     if (snapshot === undefined) {
-      snapshot = { context, values: new Map(), refreshing: undefined, loaded: false };
+      snapshot = { context, values: new Map(), etag: undefined, refreshing: undefined, loaded: false };
       if (this.snapshots.size < MAX_CONTEXTS) this.snapshots.set(key, snapshot);
       else this.report("contexts", `more than ${MAX_CONTEXTS} different contexts, new ones are not cached`);
       const first = this.refresh(snapshot);
@@ -94,16 +105,18 @@ export class CachedProvider implements Provider {
 
   /** Reads every flag of the list for one context. Never rejects. One at a time for each context. */
   private refresh(snapshot: Snapshot): Promise<void> {
-    snapshot.refreshing ??= this.readValues(snapshot.context)
+    snapshot.refreshing ??= this.readValues(snapshot.context, snapshot.etag)
       .catch(() => undefined)
-      .then((raw) => {
+      .then((answer) => {
         snapshot.refreshing = undefined;
         snapshot.loaded = true;
-        if (raw === undefined) return this.markDown();
+        if (answer === undefined) return this.markDown();
         if (this.down) this.log("flags: the relay answers again");
         this.down = false;
+        if (answer === "unchanged") return;
+        snapshot.etag = answer.etag;
         for (const [flag, definition] of Object.entries(this.list)) {
-          const value = raw[flag];
+          const value = answer.values[flag];
           if (isAllowed(definition, value)) {
             snapshot.values.set(flag, value as FlagValue);
             this.reported.delete(flag);

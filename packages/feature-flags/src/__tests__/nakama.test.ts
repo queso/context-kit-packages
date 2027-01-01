@@ -11,7 +11,8 @@ beforeAll(() => {
   script = readFileSync(`${import.meta.dir}/../../dist/test/nakama.js`, "utf8");
 });
 
-type Answer = (() => { code: number; body: string }) | "throws";
+type Headers = Record<string, string>;
+type Answer = ((sent: Headers) => { code: number; body: string; headers?: Record<string, string[]> }) | "throws";
 const answer =
   (values: Record<string, unknown>): Answer =>
   () => ({
@@ -42,7 +43,7 @@ function server(first: Answer) {
     httpRequest: (url: string, _m: string, headers: Record<string, string>, _b: string, timeout: number) => {
       requests.push({ url, headers, timeout });
       if (state.answer === "throws") throw new Error("context deadline exceeded");
-      return state.answer();
+      return state.answer({ ...headers });
     },
     matchCreate: (name: string) => {
       expect(name).toBe("feature_flags");
@@ -165,4 +166,51 @@ test("the log names a second flag that goes wrong, and not each different text o
   s.state.answer = () => ({ code: 500 + request++, body: "" });
   s.run(40);
   expect(s.logs).toHaveLength(3);
+});
+
+/** As the relay answers: an ETag over the body, and a 304 to a request that has it. */
+const withETag =
+  (values: Record<string, unknown>): Answer =>
+  (sent) => {
+    const { body } = (answer(values) as Exclude<Answer, string>)({});
+    const etag = `"${Bun.hash(body)}"`;
+    return sent["If-None-Match"] === etag
+      ? { code: 304, body: "", headers: { Etag: [etag] } }
+      : { code: 200, body, headers: { Etag: [etag] } };
+  };
+
+describe("ETags", () => {
+  test("an answer that did not change is a 304, and a flip still arrives", () => {
+    const s = server(withETag(good));
+    const { flags } = s.vm();
+    expect(flags.get(s.nk, "new-page")).toBe(true);
+    s.run(35);
+    const sent = s.requests.map((r) => r.headers["If-None-Match"]);
+    expect(sent[0]).toBeUndefined();
+    expect(sent.slice(1).every((tag) => tag !== undefined && tag === sent[1])).toBe(true);
+    expect(flags.get(s.nk, "new-page")).toBe(true);
+    s.state.answer = withETag({ ...good, "new-page": false });
+    s.run(10);
+    expect(flags.get(s.nk, "new-page")).toBe(false);
+    expect(s.logs).toEqual([]);
+  });
+
+  test("after a failure it asks for everything again, and the log is right", () => {
+    const wrong = { ...good, "mail-sender": "apy" };
+    const s = server(withETag(wrong));
+    s.vm().flags.get(s.nk, "new-page");
+    s.run(21);
+    s.state.answer = "throws";
+    s.run(10);
+    s.state.answer = withETag(wrong);
+    s.run(20);
+    expect(s.logs).toHaveLength(3); // the wrong value, the failure, the wrong value again
+    expect(s.logs[2]).toContain('mail-sender="apy"');
+  });
+
+  test("a 304 that nobody asked for is a failure", () => {
+    const s = server(() => ({ code: 304, body: "" }));
+    expect(s.vm().flags.get(s.nk, "mail-sender")).toBe("smtp");
+    expect(s.logs).toHaveLength(1);
+  });
 });

@@ -44,9 +44,37 @@ const sender = await flags.get("mail-sender", { tenant: tenant.id });
 
 The compiler refuses a flag name that is not in the list, a default that is not one of the flag's values, and a comparison with a value the flag cannot have.
 
-In Next.js, read flags in a Server Component, a Route Handler or a Server Action. A page that is rendered at build time has the value of the build. Give such a page `export const dynamic = "force-dynamic"`. A browser never talks to the flag server: pass the value to a Client Component as a prop.
+In Next.js, read flags in a Server Component, a Route Handler or a Server Action. A page that is rendered at build time has the value of the build. Give such a page `export const dynamic = "force-dynamic"`.
 
 Without `url`, every flag has its default and nothing is requested. This is how tests and local development run.
+
+### Flags in the browser
+
+Read the flag on the server and the browser makes no request at all. This is the normal way. Render what the flag decides, or pass the value to a Client Component as a prop:
+
+```tsx
+// app/page.tsx, a Server Component
+return <Editor toolbar={await flags.get("new-toolbar")} />;
+```
+
+Some code has no server render to get the value from, such as a page that stays open for hours. For that, an app can offer some of its flags at an address of its own. Mark them, and mount the handler:
+
+```ts
+// lib/flags.ts
+"new-toolbar": { default: false, browser: true },
+
+// app/api/flags/route.ts
+import { flags } from "@/lib/flags";
+
+export const GET = flags.browserHandler();
+```
+
+`GET /api/flags` then answers `{"new-toolbar":true}`. The handler takes a `Request` and returns a `Response`, so Hono mounts it as well: `app.get("/api/flags", (c) => handler(c.req.raw))`.
+
+- Anybody who can open the address sees the names and values of the flags with `browser: true`. Every other flag stays out of the answer, its name too.
+- The flag server's address and key stay on the server. The values come from the app's memory, so a request here makes none there.
+- The answer has an ETag of its own, over the browser flags only. A browser sends it back by itself, and the handler answers 304 while nothing changed. A flip of another flag does not show.
+- For rules, give the context: `flags.browserHandler(async (request) => ({ tenant: await tenantOf(request) }))`. Take it from the session. A context from the query or the body would let a visitor choose it.
 
 ### Options
 
@@ -57,6 +85,8 @@ Without `url`, every flag has its default and nothing is requested. This is how 
 | `coldStartMs` | `200` | The longest a request waits for a first value |
 | `refreshMs` | `10000` | How often the values in use are read again |
 | `log` | `console.warn` | Gets one line when the flag server stops or starts answering, and one for each flag with a wrong value |
+
+Each background read sends the ETag of the last answer, if the flag server gave one. A 304 then means that nothing changed.
 
 `flags.close()` stops the background reads. Call `createFlags` again to start over.
 
@@ -127,6 +157,7 @@ This part has no contexts, so rules on the server cannot tell one player from an
 
 ## Limits
 
+- It needs a process that keeps running. Platforms that run a server as short-lived isolates, such as Cloudflare Workers and Shopify Oxygen, have no timers between requests and may forget the values. There, ask the flag server with the platform's own cache in front.
 - A context is for a tenant, a region or the like. Do not pass a user or request id. Each different context is one request every `refreshMs` for as long as the app runs, also when it is no longer used, because dropping it would drop its last good values. Above 1,000 contexts new ones are not cached, so each of their reads asks the flag server. The log says so once.
 - Flags are on/off or a text. Numbers and objects are not supported.
 - There are no percentage rollouts per user, because the targeting key is always the same.

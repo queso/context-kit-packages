@@ -49,7 +49,8 @@ test("reads the value for each tenant and the on/off flag", async () => {
 });
 
 describe("cold start: the default from the code, within the limit, and no second wait", () => {
-  for (const mode of ["hang", "hang-after-headers", "html", "not-json", "wrong-shape", "500", "401"] as Mode[]) {
+  // A 304 to a request without an ETag says nothing, so it is a failure too.
+  for (const mode of ["hang", "hang-after-headers", "html", "not-json", "wrong-shape", "500", "401", "304"] as Mode[]) {
     test(mode, async () => {
       const { relay, flags } = setup();
       relay.state.mode = mode;
@@ -279,4 +280,38 @@ test("a redirect is not followed, so the key stays with the relay", async () => 
   });
   expect(await flags.get("new-page")).toBe(false);
   expect(relay.state.requests).toBe(0);
+});
+
+describe("ETags", () => {
+  test("an answer that did not change is a 304, for each context alone, and a flip still arrives", async () => {
+    const { relay, flags } = setup({ refreshMs: 20 });
+    expect(await flags.get("mail-sender", { tenant: "tenant-a" })).toBe("api");
+    expect(await flags.get("mail-sender", { tenant: "tenant-b" })).toBe("smtp");
+    await until(async () => relay.state.unchanged >= 6);
+    expect(relay.state.requests - relay.state.unchanged).toBe(2); // the first read of each context
+    expect(await flags.get("mail-sender", { tenant: "tenant-a" })).toBe("api");
+    expect(await flags.get("mail-sender", { tenant: "tenant-b" })).toBe("smtp");
+    relay.state.values["mail-sender"] = { "tenant-a": "smtp", "*": "api" };
+    await until(async () => (await flags.get("mail-sender", { tenant: "tenant-a" })) === "smtp");
+    await until(async () => (await flags.get("mail-sender", { tenant: "tenant-b" })) === "api");
+  });
+
+  test("a relay that comes back with the same values is good again", async () => {
+    const { relay, flags, problems } = setup({ refreshMs: 20 });
+    expect(await flags.get("new-page")).toBe(true);
+    relay.state.mode = "500";
+    await until(async () => problems.length === 1);
+    relay.state.mode = "ok";
+    await until(async () => problems.length === 2);
+    expect(problems[1]).toContain("answers again");
+    expect(await flags.get("new-page")).toBe(true);
+  });
+
+  test("a relay without ETags works as before", async () => {
+    const { relay, flags } = setup({ refreshMs: 20 });
+    relay.state.etags = false;
+    expect(await flags.get("new-page")).toBe(true);
+    relay.state.values["new-page"] = false;
+    await until(async () => (await flags.get("new-page")) === false);
+  });
 });

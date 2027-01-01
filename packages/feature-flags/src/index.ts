@@ -20,6 +20,14 @@ export interface FlagOptions {
 export interface Flags<T extends FlagList> {
   /** Never rejects. `context` holds what the rules look at, for example `{ tenant }`. */
   get<K extends keyof T & string>(flag: K, context?: Record<string, string>): Promise<FlagValue<T[K]>>;
+  /**
+   * A GET handler for the app's own browser code. It answers the flags marked `browser: true` as one
+   * JSON object, and says nothing about the others. `context` gives the rules their input. It runs on
+   * the server, so take it from the session and not from what the browser claims.
+   */
+  browserHandler(
+    context?: (request: Request) => Record<string, string> | Promise<Record<string, string>>,
+  ): (request: Request) => Promise<Response>;
   close(): Promise<void>;
 }
 
@@ -47,7 +55,7 @@ export function createFlags<const T extends FlagList>(list: T & CheckedList<T>, 
     );
   }
   const client = OpenFeature.getClient(domain);
-  return {
+  return withBrowserHandler(list, {
     async get(flag, context = {}) {
       const definition = list[flag] as FlagList[string];
       // Rules need a targeting key on some servers. We never target one user, so it is always the same,
@@ -60,14 +68,37 @@ export function createFlags<const T extends FlagList>(list: T & CheckedList<T>, 
       return (isAllowed(definition, value) ? value : definition.default) as FlagValue<T[typeof flag]>;
     },
     close: () => OpenFeature.getProvider(domain).onClose?.() ?? Promise.resolve(),
-  };
+  });
 }
 
 /** Without a relay. OpenFeature is left out, because the app may have a provider of its own there. */
 function defaults<T extends FlagList>(list: T): Flags<T> {
-  return {
+  return withBrowserHandler(list, {
     get: (flag) => Promise.resolve((list[flag] as FlagList[string]).default as FlagValue<T[typeof flag]>),
     close: () => Promise.resolve(),
+  });
+}
+
+function withBrowserHandler<T extends FlagList>(list: T, flags: Omit<Flags<T>, "browserHandler">): Flags<T> {
+  const names = Object.keys(list).filter((flag) => list[flag]!.browser === true);
+  return {
+    ...flags,
+    browserHandler:
+      (contextOf = () => ({})) =>
+      async (request) => {
+        const context = await contextOf(request);
+        const values = await Promise.all(names.map(async (flag) => [flag, await flags.get(flag, context)]));
+        const body = JSON.stringify(Object.fromEntries(values));
+        // Over this answer alone. The server's own ETag would show when a hidden flag changes.
+        const etag = `"${createHash("sha256").update(body).digest("base64url")}"`;
+        // no-cache lets the browser keep the answer, and makes it ask each time if it still holds.
+        const headers = { "Cache-Control": "private, no-cache", ETag: etag };
+        const known = (request.headers.get("If-None-Match") ?? "")
+          .split(",")
+          .map((tag) => tag.trim().replace(/^W\//, ""));
+        if (known.includes(etag)) return new Response(null, { status: 304, headers });
+        return new Response(body, { headers: { ...headers, "Content-Type": "application/json" } });
+      },
   };
 }
 
@@ -86,9 +117,11 @@ function relay(baseUrl: string, apiKey: string | undefined): ReadValues {
     ((input, init) =>
       fetch(input, { ...init, redirect: "error", signal: AbortSignal.timeout(BACKGROUND_MS) })) as typeof fetch,
   );
-  return async (context) => {
-    const values = valuesIn((await api.postBulkEvaluateFlags({ context })).value);
+  return async (context, etag) => {
+    const answer = await api.postBulkEvaluateFlags({ context }, etag);
+    if (answer.httpStatus === 304 && etag !== undefined) return "unchanged";
+    const values = valuesIn(answer.value);
     if (values === undefined) throw new Error("not an OFREP bulk answer");
-    return values;
+    return { values, etag: answer.httpResponse?.headers.get("ETag") ?? undefined };
   };
 }

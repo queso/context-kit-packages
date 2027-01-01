@@ -2,19 +2,25 @@
 
 /**
  * An on/off flag, or a choice from a list of texts. The default is today's behaviour. An optional
- * flag may be missing from the flags file, which then says nothing about it.
+ * flag may be missing from the flags file, which then says nothing about it. A browser flag is one
+ * that anybody may see.
  */
 export type FlagDefinition =
-  | { readonly default: boolean; readonly values?: undefined; readonly optional?: boolean }
-  | { readonly values: readonly string[]; readonly default: string; readonly optional?: boolean };
+  | (Options & { readonly default: boolean; readonly values?: undefined })
+  | (Options & { readonly values: readonly string[]; readonly default: string });
+
+export interface Options {
+  readonly optional?: boolean;
+  readonly browser?: boolean;
+}
 
 export type FlagList = Readonly<Record<string, FlagDefinition>>;
 
 /** Makes the compiler refuse a default that is not one of the flag's own values. */
 export type CheckedList<T> = {
   readonly [K in keyof T]: T[K] extends { readonly values: readonly (infer V)[] }
-    ? { readonly values: readonly V[]; readonly default: V; readonly optional?: boolean }
-    : { readonly default: boolean; readonly optional?: boolean };
+    ? Options & { readonly values: readonly V[]; readonly default: V }
+    : Options & { readonly default: boolean };
 };
 
 export type FlagValue<D> = D extends { readonly values: readonly (infer V)[] } ? V : boolean;

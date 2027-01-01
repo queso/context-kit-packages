@@ -16,6 +16,12 @@ export async function check() {
   if ((await flags.get("new-page")) === "on") return;
   return page;
 }
+export const handler: (request: Request) => Promise<Response> = flags.browserHandler();
+createFlags({ "new-page": { default: false, browser: true, optional: true } });
+// @ts-expect-error the default is not in the list, also for a browser flag
+createFlags({ "mail-sender": { values: ["smtp", "api"], default: "apy", browser: true } });
+// @ts-expect-error browser is true or false
+createFlags({ "new-page": { default: false, browser: "yes" } });
 // @ts-expect-error the default is not in the list
 createFlags({ "mail-sender": { values: ["smtp", "api"], default: "apy" } });
 // @ts-expect-error an on/off flag has an on/off default

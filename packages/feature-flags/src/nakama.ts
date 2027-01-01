@@ -10,6 +10,7 @@ import { type CheckedList, type FlagList, type FlagValue, isAllowed, valuesIn } 
 export const MATCH_NAME = "feature_flags";
 const PREFIX = "feature_flags.";
 const OWNER = PREFIX + "poller";
+const ETAG = PREFIX + "etag";
 /** A poller that stops is replaced by the next get() after this long. */
 const OWNER_TTL_SEC = 30;
 const REFRESH_SEC = 10;
@@ -71,8 +72,12 @@ export function refresh(
   try {
     const headers: { [name: string]: string } = { "Content-Type": "application/json" };
     if (ctx.env["FLAGS_API_KEY"]) headers["X-API-Key"] = ctx.env["FLAGS_API_KEY"]!;
+    const etag = nk.localcacheGet(ETAG, "") as string;
+    if (etag !== "") headers["If-None-Match"] = etag;
     const body = JSON.stringify({ context: { targetingKey: "server" } });
     const response = nk.httpRequest(url + "/ofrep/v1/evaluate/flags", "post", headers, body, timeoutMs);
+    // Nothing changed since the last good answer, so neither did its problems.
+    if (response.code === 304 && etag !== "") return;
     const values = response.code === 200 ? valuesIn(JSON.parse(response.body)) : undefined;
     if (values === undefined) throw new Error("HTTP " + response.code + ", not an OFREP bulk answer");
     for (const list of lists) {
@@ -84,10 +89,13 @@ export function refresh(
           problem += " " + flag + "=" + JSON.stringify(values[flag]);
       }
     }
+    nk.localcachePut(ETAG, etagOf(response));
     if (problem !== "") problem = "not in the flags file, or set to a value the code does not know:" + problem;
   } catch (error) {
     unreadable = true;
     problem = "the relay cannot be read: " + error;
+    // Ask for everything next time, so that the log can say what is right and wrong by then.
+    nk.localcachePut(ETAG, "");
   }
   // One line for each change of state, not one for each poll. The text of a failed request can
   // differ each time, so all of those count as one state.
@@ -97,6 +105,15 @@ export function refresh(
     else logger.warn("feature flags: %s. Last good values and defaults stay in use", problem);
   }
   nk.localcachePut(PREFIX + "problem", state);
+}
+
+function etagOf(response: nkruntime.HttpResponse): string {
+  // An object with a list for each name. The type in nakama-runtime says string[].
+  const headers = (response.headers || {}) as unknown as { [name: string]: string[] };
+  for (const name of Object.keys(headers)) {
+    if (name.toLowerCase() === "etag") return String(headers[name]![0]);
+  }
+  return "";
 }
 
 export function init(ctx: nkruntime.Context, logger: nkruntime.Logger, nk: nkruntime.Nakama) {
